@@ -4,7 +4,14 @@
  * not exactly the expected api.trakt.tv path, never follows redirects, reads bodies under a
  * streaming byte cap, maps error statuses to fixed messages built only from allowlisted
  * structured fields (never upstream text), and handles HTTP 429 without ever retrying a
- * mutating request.
+ * mutating request. A 429 reports Trakt's `X-Ratelimit` details and, as far as the response
+ * shows, which limiter answered (see `RateLimitSource`). Raw upstream header text never lands in
+ * an error message: a non-JSON `X-Ratelimit` value goes, sanitized, only to the structured log
+ * line and the error's `rateLimit.raw` field.
+ *
+ * Errors thrown before any request was handed to `fetch` (a credential that is not connected, a
+ * rewritten path, a call already cancelled) are marked: `requestNotSent(error)` is then true, so
+ * callers can tell "Trakt certainly applied nothing" from "the request may have reached Trakt".
  */
 import { ProviderError } from "apps";
 import {
@@ -15,7 +22,7 @@ import {
   TRAKT_API_VERSION,
   USER_AGENT,
 } from "./constants.js";
-import { TraktApiError, TraktRateLimitedError } from "./errors.js";
+import { TraktApiError, TraktRateLimitedError, type RateLimitDetails, type RateLimitSource } from "./errors.js";
 import type { TraktPath } from "./validation.js";
 
 /** An account whose credential placements render as request headers. */
@@ -63,6 +70,50 @@ export interface TraktResponse {
   readonly status: number;
   readonly data: unknown;
   readonly pagination?: Pagination;
+}
+
+const notSent = new WeakSet<object>();
+
+/** Whether this error was thrown before the request was handed to `fetch`, so Trakt never saw it. */
+export function requestNotSent(error: unknown): boolean {
+  return typeof error === "object" && error !== null && notSent.has(error);
+}
+
+/** Run pre-send work; anything it throws is marked as not sent (non-objects are wrapped). */
+function beforeSend<T>(work: () => T): T {
+  try {
+    return work();
+  } catch (error) {
+    const marked = typeof error === "object" && error !== null ? error : new Error(String(error));
+    notSent.add(marked);
+    throw marked;
+  }
+}
+
+/** The URL and fetch options for a request; throws (marked not sent) when it cannot be sent. */
+function prepareRequest(context: TraktHttpContext, request: TraktRequest): { url: string; init: RequestInit } {
+  return beforeSend(() => {
+    context.signal.throwIfAborted();
+    const url = buildUrl(request.target, request.query);
+    const init: RequestInit = {
+      method: request.method,
+      headers: traktHeaders(context),
+      signal: context.signal,
+      // Never follow a redirect: credentials must not be replayed to any other URL.
+      redirect: "manual",
+    };
+    if (request.body !== undefined) init.body = JSON.stringify(request.body);
+    return { url, init };
+  });
+}
+
+/**
+ * Check, without sending anything, that this request could be sent now: the call is not
+ * cancelled, both accounts render their credentials, and the path stays on api.trakt.tv. Throws
+ * the same (not-sent) error `traktRequest` would.
+ */
+export function assertSendable(context: TraktHttpContext, request: TraktRequest): void {
+  prepareRequest(context, request);
 }
 
 /**
@@ -121,26 +172,159 @@ export function readPagination(headers: Headers): Pagination | undefined {
   };
 }
 
-/** `Retry-After` as seconds: a non-negative integer or an HTTP date. */
+const MONTHS = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
+const MONTH = MONTHS.join("|");
+const DAY = "Mon|Tue|Wed|Thu|Fri|Sat|Sun";
+const TIME = "([0-9]{2}):([0-9]{2}):([0-9]{2})";
+/** IMF-fixdate (RFC 7231 preferred): `Sun, 06 Nov 1994 08:49:37 GMT`. */
+const IMF_FIXDATE = new RegExp(`^(?:${DAY}), ([0-9]{2}) (${MONTH}) ([0-9]{4}) ${TIME} GMT$`);
+/** Obsolete RFC 850: `Sunday, 06-Nov-94 08:49:37 GMT`. */
+const RFC_850 = new RegExp(`^(?:Monday|Tuesday|Wednesday|Thursday|Friday|Saturday|Sunday), ([0-9]{2})-(${MONTH})-([0-9]{2}) ${TIME} GMT$`);
+/** Obsolete asctime: `Sun Nov  6 08:49:37 1994` (always GMT). */
+const ASCTIME = new RegExp(`^(?:${DAY}) (${MONTH}) ( [0-9]|[0-9]{2}) ${TIME} ([0-9]{4})$`);
+
+/** Epoch ms for a valid calendar date and time in GMT, or undefined. */
+function utc(year: number, month: string, day: number, hour: number, minute: number, second: number): number | undefined {
+  const monthIndex = MONTHS.indexOf(month);
+  if (monthIndex < 0 || hour > 23 || minute > 59 || second > 60) return undefined;
+  const when = Date.UTC(year, monthIndex, day, hour, minute, Math.min(second, 59));
+  const date = new Date(when);
+  if (date.getUTCFullYear() !== year || date.getUTCMonth() !== monthIndex || date.getUTCDate() !== day) return undefined;
+  return when;
+}
+
+/** An HTTP-date in any of the three formats RFC 7231 §7.1.1.1 requires recipients to accept. */
+export function parseHttpDate(value: string, now: number = Date.now()): number | undefined {
+  let match = IMF_FIXDATE.exec(value);
+  if (match !== null) {
+    const [, day, month, year, h, m, s] = match;
+    return utc(Number(year), month!, Number(day), Number(h), Number(m), Number(s));
+  }
+  match = RFC_850.exec(value);
+  if (match !== null) {
+    const [, day, month, yy, h, m, s] = match;
+    // A two-digit year more than 50 years in the future means the most recent past such year.
+    const currentYear = new Date(now).getUTCFullYear();
+    let year = Math.floor(currentYear / 100) * 100 + Number(yy);
+    if (year > currentYear + 50) year -= 100;
+    return utc(year, month!, Number(day), Number(h), Number(m), Number(s));
+  }
+  match = ASCTIME.exec(value);
+  if (match !== null) {
+    const [, month, day, h, m, s, year] = match;
+    return utc(Number(year), month!, Number(day!.trim()), Number(h), Number(m), Number(s));
+  }
+  return undefined;
+}
+
+/**
+ * `Retry-After` as seconds: non-negative integer delta-seconds, or an HTTP-date (IMF-fixdate,
+ * RFC 850 or asctime). Anything else (`-5`, `1.5`, `soon 1`) is ignored rather than read as 0.
+ */
 export function parseRetryAfter(value: string | null, now: number = Date.now()): number | undefined {
   if (value === null) return undefined;
   const trimmed = value.trim();
   if (/^[0-9]{1,6}$/.test(trimmed)) return Number(trimmed);
-  const when = Date.parse(trimmed);
-  if (!Number.isFinite(when)) return undefined;
+  const when = parseHttpDate(trimmed, now);
+  if (when === undefined) return undefined;
   return Math.max(0, Math.ceil((when - now) / 1000));
+}
+
+const BUCKET_NAME = /^[A-Z_]{1,64}$/;
+
+/** Printable ASCII only, capped: header text is upstream-controlled and lands in messages. */
+export function sanitizeHeaderText(value: string, maxLength = 200): string {
+  const printable = value.replace(/[^\x20-\x7E]/g, "").trim();
+  return printable.length <= maxLength ? printable : `${printable.slice(0, maxLength - 1)}…`;
+}
+
+const nonNegativeInteger = (value: unknown): number | undefined =>
+  typeof value === "number" && Number.isSafeInteger(value) && value >= 0 ? value : undefined;
+
+/**
+ * Trakt's `X-Ratelimit` header. Well-formed JSON yields its fields (each kept only when it has
+ * the documented shape); anything else yields `raw`, the sanitized header text. Absent: undefined.
+ */
+export function parseRateLimitHeader(value: string | null): RateLimitDetails | undefined {
+  if (value === null) return undefined;
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(value);
+  } catch {
+    parsed = undefined;
+  }
+  if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed)) {
+    return { raw: sanitizeHeaderText(value) };
+  }
+  const record = parsed as Record<string, unknown>;
+  const details: { -readonly [K in keyof RateLimitDetails]: RateLimitDetails[K] } = {};
+  if (typeof record.name === "string" && BUCKET_NAME.test(record.name)) details.name = record.name;
+  const period = nonNegativeInteger(record.period);
+  if (period !== undefined) details.period = period;
+  const limit = nonNegativeInteger(record.limit);
+  if (limit !== undefined) details.limit = limit;
+  const remaining = nonNegativeInteger(record.remaining);
+  if (remaining !== undefined) details.remaining = remaining;
+  if (typeof record.until === "string" && record.until.length <= 40 && Number.isFinite(Date.parse(record.until))) {
+    details.until = new Date(record.until).toISOString();
+  }
+  if (Object.keys(details).length === 0) details.raw = sanitizeHeaderText(value);
+  return details;
 }
 
 /** The bucket name from Trakt's `X-Ratelimit` JSON header, when well formed. */
 export function parseRateLimitBucket(value: string | null): string | undefined {
-  if (value === null) return undefined;
-  try {
-    const parsed: unknown = JSON.parse(value);
-    const name = typeof parsed === "object" && parsed !== null ? (parsed as { name?: unknown }).name : undefined;
-    return typeof name === "string" && /^[A-Z_]{1,64}$/.test(name) ? name : undefined;
-  } catch {
-    return undefined;
+  return parseRateLimitHeader(value)?.name;
+}
+
+/**
+ * Which limiter answered a 429 (see `RateLimitSource`): a named Trakt bucket in `X-Ratelimit`
+ * first, then a confirmed edge body, then "unknown" when there is neither.
+ */
+export function rateLimitSource(details: RateLimitDetails | undefined, edgeBody = false): RateLimitSource {
+  if (details?.name?.startsWith("AUTHED_") === true) return "user";
+  if (details?.name?.startsWith("UNAUTHED_") === true) return "application";
+  if (edgeBody) return "edge";
+  if (details === undefined) return "unknown";
+  return "trakt_other";
+}
+
+const SOURCE_TEXT: Readonly<Record<RateLimitSource, string>> = {
+  user: "Trakt's per-user limit for your signed-in account",
+  application: "Trakt's unauthenticated limit, counted per client ID and public IP (on Executor Cloud that IP may be shared with other tenants)",
+  trakt_other: "a Trakt API limit",
+  edge:
+    "an edge (Cloudflare) limit in front of Trakt's API, which counts by IP (on Executor Cloud, a shared egress IP), not your account's Trakt quota",
+  unknown:
+    "no X-Ratelimit header, so the limiter is not identified; this is likely an edge or shared-IP limit in front of Trakt's API (or the header was stripped on the way), so it is not necessarily your account's Trakt quota",
+};
+
+/** One readable clause from the parsed header and the classification. */
+function describeRateLimit(details: RateLimitDetails | undefined, source: RateLimitSource): string {
+  const parts: string[] = [];
+  if (details?.name !== undefined) parts.push(details.name);
+  if (details?.remaining !== undefined && details.limit !== undefined) {
+    parts.push(`${details.remaining} of ${details.limit} left${details.period === undefined ? "" : ` per ${details.period} s`}`);
+  } else if (details?.limit !== undefined) {
+    parts.push(`limit ${details.limit}${details.period === undefined ? "" : ` per ${details.period} s`}`);
   }
+  if (details?.until !== undefined) parts.push(`resets ${details.until}`);
+  // The raw header text is upstream-controlled: it goes to the structured log, never the message.
+  if (details?.raw !== undefined) parts.push("X-Ratelimit header not in Trakt's documented JSON form");
+  parts.push(SOURCE_TEXT[source]);
+  return parts.join(", ");
+}
+
+/** A Cloudflare rate-limit page (error 1015) or any HTML body: the edge answered, not the API. */
+async function looksLikeEdgeBody(response: Response): Promise<boolean> {
+  const type = response.headers.get("content-type") ?? "";
+  let text = "";
+  try {
+    text = await readBodyCapped(response, MAX_ERROR_BODY_BYTES);
+  } catch {
+    return /text\/html/i.test(type);
+  }
+  return /text\/html/i.test(type) || /error code:?\s*1015/i.test(text) || /<html/i.test(text);
 }
 
 const sleep = (milliseconds: number, signal: AbortSignal): Promise<void> =>
@@ -352,15 +536,7 @@ export const isRedirect = (response: Response): boolean =>
  * every other 429, and every 429 on POST or DELETE, throws `TraktRateLimitedError`.
  */
 export async function traktRequest(context: TraktHttpContext, request: TraktRequest): Promise<TraktResponse> {
-  const url = buildUrl(request.target, request.query);
-  const init: RequestInit = {
-    method: request.method,
-    headers: traktHeaders(context),
-    signal: context.signal,
-    // Never follow a redirect: credentials must not be replayed to any other URL.
-    redirect: "manual",
-  };
-  if (request.body !== undefined) init.body = JSON.stringify(request.body);
+  const { url, init } = prepareRequest(context, request);
 
   for (let attempt = 0; ; attempt += 1) {
     const response = await context.fetch(url, init);
@@ -374,30 +550,54 @@ export async function traktRequest(context: TraktHttpContext, request: TraktRequ
       );
     }
     if (response.status === 429) {
-      const retryAfter = parseRetryAfter(response.headers.get("retry-after"));
-      const bucket = parseRateLimitBucket(response.headers.get("x-ratelimit"));
-      await discard(response);
+      const retryAfterHeader = response.headers.get("retry-after");
+      const details = parseRateLimitHeader(response.headers.get("x-ratelimit"));
+      const untilWait =
+        details?.until === undefined ? undefined : Math.max(0, Math.ceil((Date.parse(details.until) - Date.now()) / 1_000));
+      const retryAfter = parseRetryAfter(retryAfterHeader) ?? untilWait;
       if (
         request.method === "GET" &&
         attempt === 0 &&
         retryAfter !== undefined &&
         retryAfter <= MAX_GET_RETRY_WAIT_SECONDS
       ) {
+        await discard(response);
         await sleep(retryAfter * 1_000, context.signal);
         continue;
       }
+      const edgeBody = await looksLikeEdgeBody(response);
+      const source = rateLimitSource(details, edgeBody);
       const wait = retryAfter === undefined ? "Wait before trying again" : `Retry after ${retryAfter} s`;
       const writeNote =
         request.method === "GET"
           ? ""
           : " The request was not applied by Trakt and was not retried automatically; Trakt allows about one write per second.";
-      throw new TraktRateLimitedError(
-        `Trakt rate limit reached (HTTP 429${bucket === undefined ? "" : `, ${bucket}`}). ${wait}.${writeNote} (${request.method} ${request.target.route})`,
+      const edgeNote = edgeBody ? " The body was an edge (Cloudflare) rate-limit page." : "";
+      const error = new TraktRateLimitedError(
+        `Trakt rate limit reached (HTTP 429: ${describeRateLimit(details, source)}). ${wait}.${edgeNote}${writeNote} (${request.method} ${request.target.route})`,
         request.method,
         request.target.route,
         retryAfter,
-        bucket,
+        details?.name,
+        details,
+        source,
+        retryAfterHeader === null ? undefined : sanitizeHeaderText(retryAfterHeader, 64),
+        edgeBody,
       );
+      // One structured line for Executor's logs: no credentials, no URL query, no body text.
+      console.warn(
+        JSON.stringify({
+          event: "trakt_rate_limited",
+          method: request.method,
+          route: request.target.route,
+          source,
+          retryAfterSeconds: retryAfter ?? null,
+          retryAfterHeader: error.retryAfterRaw ?? null,
+          rateLimit: details ?? null,
+          edgeBody,
+        }),
+      );
+      throw error;
     }
     if (!response.ok) throw await statusError(response, request);
     const data = await readJson(response, request);

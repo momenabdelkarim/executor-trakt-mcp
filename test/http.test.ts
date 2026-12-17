@@ -3,7 +3,7 @@
  * 429 handling (GET may retry once, POST/DELETE never), and error-status mapping.
  */
 import { ProviderError } from "apps";
-import { describe, expect, it } from "vitest";
+import { beforeEach, describe, expect, it, vi } from "vitest";
 import { TraktApiError, TraktRateLimitedError } from "../src/errors.js";
 import {
   buildUrl,
@@ -133,6 +133,9 @@ describe("pagination metadata", () => {
 });
 
 describe("HTTP 429", () => {
+  beforeEach(() => {
+    vi.spyOn(console, "warn").mockImplementation(() => undefined);
+  });
   const limited = (retryAfter?: string) =>
     emptyResponse(429, {
       ...(retryAfter === undefined ? {} : { "retry-after": retryAfter }),
@@ -141,9 +144,31 @@ describe("HTTP 429", () => {
 
   it("parses Retry-After as seconds or an HTTP date", () => {
     expect(parseRetryAfter("3")).toBe(3);
+    expect(parseRetryAfter(" 0 ")).toBe(0);
     expect(parseRetryAfter(new Date(10_000).toUTCString(), 0)).toBe(10);
     expect(parseRetryAfter("soon")).toBeUndefined();
     expect(parseRetryAfter(null)).toBeUndefined();
+  });
+
+  it("accepts only delta-seconds and the three HTTP-date formats in Retry-After", () => {
+    const now = Date.parse("1994-11-06T08:49:00Z");
+    // IMF-fixdate, RFC 850 and asctime all name the same instant, 37 s after `now`.
+    expect(parseRetryAfter("Sun, 06 Nov 1994 08:49:37 GMT", now)).toBe(37);
+    expect(parseRetryAfter("Sunday, 06-Nov-94 08:49:37 GMT", now)).toBe(37);
+    expect(parseRetryAfter("Sun Nov  6 08:49:37 1994", now)).toBe(37);
+    expect(parseRetryAfter("Sun, 06 Nov 1994 08:48:00 GMT", now)).toBe(0);
+    // Junk that Date.parse would read as a past date (so a 0 s wait and an immediate GET retry).
+    for (const junk of ["-5", "1.5", "soon 1", "1e3", "+5", "0x10", "Sun, 31 Feb 1994 08:49:37 GMT", "Sun, 06 Nov 1994 25:00:00 GMT", "06 Nov 1994 08:49:37", "2026-12-17T12:00:00Z", ""]) {
+      expect(parseRetryAfter(junk, now), junk).toBeUndefined();
+    }
+  });
+
+  it("does not retry a GET at once on a junk Retry-After", async () => {
+    const mock = mockContext().respond(emptyResponse(429, { "retry-after": "-5" }), jsonResponse([]));
+    const error = await runError("movies.trending", {}, mock);
+    expect(error).toBeInstanceOf(TraktRateLimitedError);
+    expect((error as TraktRateLimitedError).retryAfterSeconds).toBeUndefined();
+    expect(mock.requests).toHaveLength(1);
   });
 
   it("parses the X-Ratelimit bucket name and ignores anything malformed", () => {

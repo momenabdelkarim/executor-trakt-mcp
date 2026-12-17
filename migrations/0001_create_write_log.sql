@@ -1,0 +1,21 @@
+CREATE TABLE write_log (
+  seq INTEGER PRIMARY KEY,
+  id TEXT NOT NULL UNIQUE,
+  owner TEXT NOT NULL,
+  created_at INTEGER NOT NULL,
+  tool TEXT NOT NULL,
+  method TEXT NOT NULL,
+  route TEXT NOT NULL,
+  request TEXT,
+  outcome TEXT NOT NULL,
+  response_summary TEXT,
+  reversible INTEGER NOT NULL DEFAULT 0,
+  undo_action TEXT,
+  undo_payload TEXT,
+  undo_requires_approval INTEGER NOT NULL DEFAULT 0,
+  undo_note TEXT,
+  irreversible_reason TEXT,
+  undo_state TEXT,
+  undone_at INTEGER,
+  undo_summary TEXT
+);

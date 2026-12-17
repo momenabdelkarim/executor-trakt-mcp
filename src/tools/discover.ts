@@ -1,13 +1,14 @@
 /** Personal recommendations and the "my" calendars. */
 import { array, boolean, object } from "apps";
 import { readTool, writeTool } from "../define.js";
-import { traktRequest } from "../http.js";
 import { finish } from "../sanitize.js";
 import { dateSchema, enumOf, integer, mediaIdSchema } from "../schemas.js";
 import { buildSyncBody } from "../sync.js";
 import { calendarDate, integerInRange, joinPath, mediaId, oneOf, traktPath } from "../validation.js";
 import { extendedFull, fixedPath, fullSchema, getResult } from "./common.js";
 import { idItem } from "./items.js";
+import { planRecommendationHide, planRecommendationUnhide } from "../journal/plans.js";
+import { journaledRequest, withLog } from "../journal/record.js";
 
 // ── Recommendations ────────────────────────────────────────────────────────
 
@@ -48,9 +49,15 @@ export const recommendationsHide = writeTool(
   },
   async (context, input) => {
     const type = oneOf(input.type, REC_TYPES, "type");
-    const target = joinPath(fixedPath(`/recommendations/${type}s`), traktPath`/${mediaId(input.id)}`);
-    const response = await traktRequest(context, { method: "DELETE", target });
-    return finish({ hidden: true, type, id: input.id, status: response.status });
+    const id = mediaId(input.id);
+    const target = joinPath(fixedPath(`/recommendations/${type}s`), traktPath`/${id}`);
+    const { response, log } = await journaledRequest(context, {
+      tool: "recommendations.hide",
+      request: { method: "DELETE", target },
+      plan: () => planRecommendationHide(type, id),
+      summarize: (answer) => ({ status: answer.status }),
+    });
+    return withLog(finish({ hidden: true, type, id: input.id, status: response.status }), log);
   },
 );
 
@@ -65,12 +72,13 @@ export const recommendationsUnhide = writeTool(
     idempotent: true,
   },
   async (context, input) => {
-    const response = await traktRequest(context, {
-      method: "POST",
-      target: fixedPath("/users/hidden/recommendations/remove"),
-      body: buildSyncBody(input, ["movies", "shows"], {}),
+    const body = buildSyncBody(input, ["movies", "shows"], {});
+    const { response, log } = await journaledRequest(context, {
+      tool: "recommendations.unhide",
+      request: { method: "POST", target: fixedPath("/users/hidden/recommendations/remove"), body },
+      plan: (answer) => planRecommendationUnhide(body, answer.data),
     });
-    return finish(response.data);
+    return withLog(finish(response.data), log);
   },
 );
 

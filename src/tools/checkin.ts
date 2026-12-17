@@ -8,11 +8,12 @@
 import { object } from "apps";
 import { writeTool } from "../define.js";
 import { TraktInputError } from "../errors.js";
-import { traktRequest } from "../http.js";
 import { finish } from "../sanitize.js";
 import { idsSchemaFor, integer } from "../schemas.js";
 import { integerInRange, traktIds } from "../validation.js";
 import { fixedPath, isRecord } from "./common.js";
+import { planCheckin } from "../journal/plans.js";
+import { journaledRequest, withLog, type JournalContext } from "../journal/record.js";
 
 const NOTE =
   "This tool never sends sharing flags or a message, but Trakt then applies your account's default sharing settings, which may auto-post the check-in to connected social accounts (turn auto-sharing off in Trakt's web settings to prevent that). Fails with HTTP 409 while another check-in is active.";
@@ -24,6 +25,16 @@ function checkinSummary(data: unknown): unknown {
   return { id, watched_at, movie, show, episode };
 }
 
+async function checkIn(context: JournalContext, tool: string, type: "movie" | "episode", body: unknown) {
+  const { response, log } = await journaledRequest(context, {
+    tool,
+    request: { method: "POST", target: fixedPath("/checkin"), body },
+    plan: (answer) => planCheckin(type, answer.data),
+    summarize: (answer) => checkinSummary(answer.data),
+  });
+  return withLog(finish(checkinSummary(response.data)), log);
+}
+
 export const checkinMovie = writeTool(
   {
     title: "Check in to a movie",
@@ -32,8 +43,7 @@ export const checkinMovie = writeTool(
   },
   async (context, input) => {
     const body = { movie: { ids: traktIds(input.ids, "ids", "movie") } };
-    const response = await traktRequest(context, { method: "POST", target: fixedPath("/checkin"), body });
-    return finish(checkinSummary(response.data));
+    return checkIn(context, "checkin.movie", "movie", body);
   },
 );
 
@@ -67,8 +77,7 @@ export const checkinEpisode = writeTool(
         },
       };
     }
-    const response = await traktRequest(context, { method: "POST", target: fixedPath("/checkin"), body });
-    return finish(checkinSummary(response.data));
+    return checkIn(context, "checkin.episode", "episode", body);
   },
 );
 

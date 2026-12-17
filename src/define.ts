@@ -87,3 +87,38 @@ export function destructiveTool<Input>(
     run,
   );
 }
+
+/**
+ * Approval for `historyLog.undo`, decided from the call's own input: Executor runs the policy
+ * with only `toolName`, `toolInput` and `signal` (no storage), so it cannot look the entry up.
+ * A call with `allowRemoval: true` returns `"user-approval"`; any other call is approved. The
+ * handler enforces the other half: it refuses, before sending anything, an undo whose reversal
+ * removes data unless `allowRemoval` is true. So an undo that removes data always went through
+ * the approval step, and one that only restores data runs without a prompt.
+ */
+export const undoApproval = <Input extends { readonly allowRemoval?: boolean | undefined }>({ toolInput }: { readonly toolInput: Input }) =>
+  toolInput.allowRemoval === true ? ("user-approval" as const) : ("approved" as const);
+
+/** `historyLog.undo`: a mutation whose approval depends on `allowRemoval` (see `undoApproval`). */
+export function undoTool<Input extends { readonly allowRemoval?: boolean | undefined }>(
+  spec: ToolSpec<Input>,
+  run: (context: TraktMutationContext, input: Input) => Promise<ToolResult>,
+) {
+  return mutation<Input, ToolResult, TraktMutationContext>(
+    {
+      title: spec.title,
+      description: spec.description,
+      input: spec.input,
+      output: toolResultSchema,
+      approval: undoApproval<Input>,
+      annotations: {
+        title: spec.title,
+        readOnlyHint: false,
+        destructiveHint: true,
+        idempotentHint: true,
+        openWorldHint: true,
+      },
+    },
+    run,
+  );
+}

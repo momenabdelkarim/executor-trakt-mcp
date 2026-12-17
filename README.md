@@ -4,7 +4,8 @@ Curated [Trakt](https://trakt.tv) tools for [Executor](https://executor.sh), bui
 
 Executor holds the Trakt credentials in its vault, runs the OAuth sign-in, and renews the token. The app code only ever sees sealed handles. Executor's proxy substitutes those handles in two declared headers, and only on requests to `api.trakt.tv`. This is a single-user personal stack: one Executor organization and one Trakt account.
 
-- **59 tools**: 44 reads, 9 routine writes, and 6 removals that declare approval on every call (a person is only asked if you connect in a prompting approval mode; see the [safety model](#safety-model)).
+- **62 tools**: 46 reads, 9 routine writes, 6 removals that declare approval on every call (a person is only asked if you connect in a prompting approval mode; see the [safety model](#safety-model)), and `historyLog.undo`.
+- **Write log with undo.** Every write is recorded in the app's own Executor SQLite database with its exact request, Trakt's answer and how to reverse it; `historyLog.undo` reverses one entry exactly once where Trakt allows it. See [Write log and undo](#write-log-and-undo).
 - **Explicit IDs only** for writes and removals. Fuzzy `title` + `year` matching is never accepted.
 - **No sharing flags, no in-band auth tools.** Check-ins never send `sharing` or `message`, so the agent cannot choose to post anywhere. Trakt then applies your account's default sharing settings, which may still auto-post check-ins to connected social accounts: if you want nothing shared, turn auto-sharing off in Trakt's web settings. There is no `clear_auth` or `start_device_auth`.
 - **History writes are per play.** `history.add` and `history.remove` take individual movies, individual episodes and play IDs, at most 25 per call; a whole show or season is refused.
@@ -14,7 +15,7 @@ Executor holds the Trakt credentials in its vault, runs the OAuth sign-in, and r
 
 Tool paths are `<group>.<tool>`.
 
-### Reads (44): run without approval
+### Reads (46): run without approval
 
 | Group | Tools |
 | --- | --- |
@@ -32,6 +33,7 @@ Tool paths are `<group>.<tool>`.
 | `user` | `profile`, `stats`, `lastActivities` |
 | `playback` | `list` |
 | `comments` | `movie`, `show`, `episode` |
+| `historyLog` | `list`, `get` (this app's write log, not your watch history) |
 
 ### Routine writes (9): run without approval (`approval: never()`)
 
@@ -40,6 +42,10 @@ Tool paths are `<group>.<tool>`.
 ### Destructive (6): approval on every call (`approval: always()`)
 
 `watchlist.remove`, `ratings.remove`, `history.remove`, `lists.removeItems`, `playback.remove`, `comments.delete`
+
+### Undo (1): approval decided per call
+
+`historyLog.undo`: approval is requested exactly when the call passes `allowRemoval: true`, which the tool requires for undos that remove data. See [Write log and undo](#write-log-and-undo).
 
 Deliberately not offered:
 - deleting or editing whole lists;
@@ -125,6 +131,56 @@ With **In your browser** (`?elicitation_mode=browser`), each removal pauses and 
 
 **No redirects.** Every request, including the API key health check, is sent with `redirect: "manual"`. A 3xx answer fails cleanly and is never followed, so credentials are never replayed to another URL.
 
+## Write log and undo
+
+Executor's own activity log keeps only metadata (no inputs or outputs) for 30 days. This app keeps its own log in its Executor SQLite database (`migrations/` creates table `write_log`):
+
+- **What is logged.** Every call of the 15 mutating tools (`checkin.movie`, `checkin.episode`, `watchlist.add/remove`, `ratings.add/remove`, `history.add/remove`, `recommendations.hide/unhide`, `lists.create/addItems/removeItems`, `playback.remove`, `comments.delete`) and every `historyLog.undo`. Each entry has the time, the tool, the method and route template, the request path and body as sent (never headers, so never credentials), a summary of Trakt's answer (counts and `not_found` for sync calls), the outcome (`applied`; `failed` when Trakt answered an error status, or the request was never sent, and nothing was applied; `uncertain` when the request may have reached Trakt but there was no usable answer), and the reversibility: `reversible`, `undo_action`, `undo_payload`, `undo_requires_approval`, `undo_note`, `irreversible_reason`, and the undo tracking `undo_state`, `undone_at`, `undo_summary`. Input refused before any request is not logged, and neither is a call that could not be sent at all (an account not connected, a call already cancelled).
+- **Logged before it is sent.** The entry is inserted as `uncertain` just before the request goes to Trakt, then settled to `applied` (with the answer summary and undo plan) or `failed` / `uncertain` when Trakt answers. Executor's `ctx.sql` refuses every statement once a call is cancelled or times out, so a write cut off in flight still stays on record as `uncertain` instead of vanishing.
+- **Each write's result** includes `historyLog: { entryId, reversible, undoRequiresApproval, undoNote | irreversibleReason }`; `undoNote` says what the undo cannot restore (for `ratings.add`: an earlier rating value). Logging is best effort: if the first insert fails, the write still goes ahead and `historyLog.error` says it was not recorded; if Trakt applied the write but the entry could not be settled, `historyLog.error` says it stays `uncertain`.
+- **Partitioned by account.** Entries are keyed to the caller's Trakt OAuth account in Executor; nobody sees or undoes another account's writes.
+- **Retention.** On every insert, entries older than 90 days are deleted, and each account keeps only its newest 500. Stored JSON is bounded (request 32 KB, answer summary 8 KB, undo payload 32 KB; an undo plan that does not fit makes the entry irreversible).
+
+### What can be undone
+
+| Original call | Undo | Removes data (needs `allowRemoval` + approval) |
+| --- | --- | --- |
+| `watchlist.add` | remove exactly the items it added | yes |
+| `watchlist.remove` | add the removed items back (added date, rank and notes are not restored) | no |
+| `ratings.add` | remove the ratings it set. **Caveat:** re-rating an item that already had a rating is undone by removing the rating, not restoring the old value: Trakt does not say whether one existed, and reading every rating first would spend GET quota on every call. The caveat is shown in the write's `historyLog.undoNote` and again when the undo asks for `allowRemoval` | yes |
+| `history.add` | find each new play by item and watch time, remove just those play IDs | yes |
+| `lists.create` | delete the list; refused if it has items by then | yes |
+| `lists.addItems` | remove exactly the items it added | yes |
+| `lists.removeItems` | add the removed items back (rank, added date and notes are not restored) | no |
+| `recommendations.hide` | unhide it | no |
+| `recommendations.unhide` | hide them again | no |
+| `checkin.movie` / `checkin.episode` | cancel the check-in, only while it is still your active one | yes |
+| `ratings.remove`, `history.remove`, `playback.remove`, `comments.delete` | irreversible: Trakt returns only counts or nothing, the old values were never read, and Trakt cannot recreate deleted comments or playback progress | n/a |
+
+Exactness rules:
+- Sync answers give per-type counts but never say *which* items changed. Items in `not_found` are dropped; a type whose count equals the remaining items is exact; a count of 0 means nothing of that type changed; any other count (for example some items were already on the watchlist) makes the entry irreversible, so an undo never touches items the call did not change.
+- `history.add`: Trakt does not return new play IDs. The undo reads your history in a window around each play's `watched_at` (±1 s for an explicit time, ±60 s around the request when Trakt stamped "now") and needs exactly one matching play per added play; otherwise it refuses. Plays added with `released` or `unknown` have no exact time, so those entries are irreversible.
+- An undo is refused, with no request sent and no state changed, when the entry is irreversible, already undone, owned by another account, or would remove data without `allowRemoval: true`.
+- **At most once.** An undo first re-validates the stored payload, runs the reads it needs (history lookup, list item count, active check-in) and checks the request could be sent (accounts connected, call not cancelled). A refusal, failure, cancellation or timeout there changes nothing, and the entry was never claimed. Only then is the entry claimed in one SQL statement (`undo_state = 'undoing'`) and one reversing request sent. A request that was never sent, or an error status from Trakt, gives the claim back (retry later); no usable answer marks the entry `undo_uncertain` and it is never sent again. Giving a claim back is best effort (a cancelled call's `ctx.sql` refuses it) and never replaces the error reported.
+- **What the undo did.** Trakt's answer is compared with what the undo sent. `historyLog.undo` returns `undone: true` and `effect: "full"` only when Trakt's `added`/`deleted` counts cover every item sent (or, for deleting a list or cancelling a check-in, Trakt answered success). Otherwise it returns `undone: false` with `effect` `partial`, `no_effect` (already in that state, or `not_found`) or `unconfirmed` (success without counts), plus `counts: { expected, changed, existing, notFound }`. The entry is marked `undone`, `undo_partial`, `undo_no_effect` or `undo_unconfirmed` (with the same account in `undo_summary`), logs the undo as its own (irreversible) entry, and is never undone again.
+
+### Approval for undo
+
+Executor runs a tool's approval policy with only `toolName`, the decoded `toolInput` and `signal`: it cannot read the app's SQLite, so it cannot look the entry up. `historyLog.undo` therefore uses a dynamic policy on its own input: `allowRemoval: true` returns `"user-approval"`, anything else `"approved"`. The handler enforces the other half: it refuses, before sending anything, an undo whose reversal removes data unless `allowRemoval` is true. So every undo that removes data has gone through the approval step, and an undo that only restores data runs without a prompt. As with the removal tools, a person is only asked if the MCP connection was authorized in a prompting approval mode.
+
+## Rate limits (HTTP 429)
+
+Trakt's rate-limit guide (updated 2026-10-13) documents `AUTHED_API_GET_LIMIT` (500 GET per 5 minutes per user), `UNAUTHED_API_GET_LIMIT` (500 GET per 5 minutes, counted per client ID and public IP) and `AUTHED_API_POST_LIMIT` (1 write per second). On a 429 it may name the bucket in an `X-Ratelimit` JSON header alongside `Retry-After`, but marks `X-Ratelimit` as optional, and a limiter in front of the API may omit `Retry-After` too.
+
+`TraktRateLimitedError` carries everything the response said: `retryAfterSeconds` (from `Retry-After`, or from `X-Ratelimit.until` when `Retry-After` is missing), `retryAfterRaw`, `rateLimit` (the parsed `name`, `period`, `limit`, `remaining`, `until`, or the sanitized `raw` header text when it is not JSON), `source`, and `edgeBody`. Its message spells this out, except that raw header text is never put in the message (it only says the header was not in the documented JSON form); one structured `trakt_rate_limited` line (no credentials, sanitized raw header included) goes to the log. `Retry-After` is read only as non-negative integer seconds or an HTTP-date (IMF-fixdate, RFC 850 or asctime); anything else is ignored. `source` is:
+- `user`: an `AUTHED_*` bucket, the signed-in account's own quota;
+- `application`: an `UNAUTHED_*` bucket, counted per client ID and public IP;
+- `trakt_other`: an `X-Ratelimit` header with another or unreadable name;
+- `edge`: a **confirmed** edge limit: no Trakt bucket was named and the body was a Cloudflare rate-limit page (error 1015 or HTML; `edgeBody` is true). Cloudflare protects `api.trakt.tv` and limits by source IP, which on Executor Cloud is an egress IP shared with other tenants. The body itself is never repeated;
+- `unknown`: **no `X-Ratelimit` header and no edge body**. This is most likely an edge or shared-IP limiter (or a proxy stripped the header), but it is not proof that the account's own Trakt quota was not the cause, and the message says so.
+
+A GET is retried at most once, and only when the wait is at most 2 s; writes are never retried.
+
 ## Deploy
 
 Prerequisites:
@@ -146,7 +202,7 @@ EXECUTOR_ORG=<your-org> ./deploy.sh             # first deploy: creates the app 
 The organization is required: set `EXECUTOR_ORG` or pass `--org`; `./deploy.sh --help` shows the usage. `deploy.sh` does four things:
 1. Checks that `executor apps framework` reports the pinned `apps` version.
 2. Runs `npm run check`, because Executor's build does not type-check.
-3. Stages an allowlist into `.deploy/`: `index.ts` and the git-tracked `src/**/*.ts` files (from `git ls-files`), plus a generated minimal `package.json`. Untracked or ignored files under `src/`, tests, the lockfile, `node_modules` and dotfiles are never uploaded.
+3. Stages an allowlist into `.deploy/`: `index.ts`, the git-tracked `src/**/*.ts` files and `migrations/*.sql` (from `git ls-files`), plus a generated minimal `package.json`. Untracked or ignored files, tests, the lockfile, `node_modules` and dotfiles are never uploaded. It refuses to deploy without migrations, and refuses while any file under `src/` or `migrations/` is untracked (`git add` or delete it first), since `npm run check` would test it but the deploy would leave it out.
 4. Runs:
 
 ```bash
@@ -155,6 +211,8 @@ executor apps create --name "Trakt" --files ./.deploy \
 executor apps deploy --app "$APP_ID" --files ./.deploy \
   --host https://api.executor.sh --organization "$EXECUTOR_ORG"    # builds and activates
 ```
+
+**Migrations.** Executor applies `migrations/NNNN_name.sql` in number order when a build activates, each once, recorded with its hash in the reserved `_executor_migrations` table. Each file here holds one statement. Never edit, rename or delete a migration once it has been deployed: Executor refuses the next deploy ("migration history changed") and keeps the previous version active. Change the schema by adding the next numbered file. Redeploying to an existing app (`--app app_…`) keeps its connected accounts: `src/providers.ts` is unchanged, and accounts are tied to the provider declarations, not to the build.
 
 You can also set `EXECUTOR_HOST`, `APP_NAME` and `SKIP_CHECKS=1`. If `executor apps framework` prints a different version, update `dependencies.apps`, run `npm install`, then run `npm run check` before deploying.
 
@@ -230,7 +288,7 @@ Trakt wants `trakt-api-key` on API requests. The question was whether its token 
 ```bash
 npm install
 npm run typecheck   # app: strict, skipLibCheck false; tests: strict
-npm test            # Vitest: mocked fetch and context, no network
+npm test            # Vitest: mocked fetch and context, real migrations on node:sqlite, no network
 npm run check       # both
 ```
 
@@ -258,7 +316,13 @@ The tests run each tool's real operation the way Executor does: decode input wit
 - pagination;
 - untrusted-content wrapping (comments, list notes and descriptions, biographies, recommendation notes);
 - batch limits;
-- the provider declarations.
+- the provider declarations;
+- the write log: migration rules (numbering, one statement each, no reserved tables), the schema, CRUD, account partitioning, the 500-entry and 90-day retention, read-only access from queries, bounded columns;
+- every mutating tool's log entry and undo metadata, including partial and ambiguous Trakt answers;
+- `historyLog.list`, `historyLog.get` and `historyLog.undo`: every undo action, refusals with no side effects, exactly-once claims, `undo_uncertain`, and the approval rule;
+- 429 diagnostics: `X-Ratelimit` parsing and classification, `Retry-After`, Cloudflare 1015 pages, the structured log line.
+
+`test/sqlite.ts` runs the real `migrations/` on `node:sqlite` with Executor's rules: synchronous transactions only, no nesting, at most 100 bound values, no `_executor_` tables, read-only queries.
 
 ```
 index.ts                 defineApp(requirements, { tools })
@@ -269,7 +333,12 @@ src/validation.ts        IDs, paths, dates, text: strict validators
 src/schemas.ts           JSON Schema helpers for tool inputs
 src/sanitize.ts          compacting, ids projection, size bounds, untrusted-content wrapping
 src/sync.ts              request bodies for sync/list writes (explicit IDs, batch cap)
-src/define.ts            readTool / writeTool / destructiveTool and their approval rules
+src/define.ts            readTool / writeTool / destructiveTool / undoTool and their approval rules
+src/journal/store.ts     write_log SQL: insert + retention, list, get, undo claims
+src/journal/plans.ts     how each write is reversed, from what was sent and what Trakt answered
+src/journal/record.ts    journaledRequest: send a write and log it (best effort)
+src/journal/undo.ts      historyLog.undo: checks, prepare, claim, one reversing request
+migrations/*.sql         the app's SQLite schema, applied by Executor in number order
 src/tools/*.ts           the tool groups and the root router (with agent instructions)
 test/*.test.ts           Vitest suite
 deploy.sh                stage + create/deploy with the Executor CLI

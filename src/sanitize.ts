@@ -23,6 +23,15 @@ export const toolResultSchema = object({
   }).optional(),
   truncated: boolean().optional(),
   notice: string().optional(),
+  /** Writes only: the write log entry recorded for this call (see `historyLog.*`). */
+  historyLog: object({
+    entryId: string().optional(),
+    reversible: boolean().optional(),
+    undoRequiresApproval: boolean().optional(),
+    irreversibleReason: string().optional(),
+    undoNote: string().optional(),
+    error: string().optional(),
+  }).optional(),
 });
 
 export type ToolResult = Infer<typeof toolResultSchema>;

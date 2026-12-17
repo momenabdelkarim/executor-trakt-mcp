@@ -15,16 +15,31 @@ import { integerInRange, isoDateTime, joinPath, oneOf, positiveSafeInteger, trak
 import { extendedFull, fixedPath, fullSchema, getResult, paging, slicePage } from "./common.js";
 import { MAX_HISTORY_ITEMS } from "../constants.js";
 import { HISTORY_BUCKETS, MEDIA_BUCKETS, historyInput, idItem, notedItem, ratedItem } from "./items.js";
+import { HISTORY_REMOVE_REASON, RATINGS_REMOVE_REASON, planHistoryAdd, planRatingsAdd, planWatchlistAdd, planWatchlistRemove, type PlanResult } from "../journal/plans.js";
+import { journaledRequest, withLog, type JournalContext } from "../journal/record.js";
 
 const MEDIA_TYPES = ["movies", "shows", "seasons", "episodes"] as const;
 const WATCHLIST_SORT = ["rank", "added", "released", "title"] as const;
 const SORT_HOW = ["asc", "desc"] as const;
 const RATING_TYPES = ["all", "movies", "shows", "seasons", "episodes"] as const;
 
-const postSync = async (context: Parameters<typeof traktRequest>[0], path: string, body: unknown) => {
-  const response = await traktRequest(context, { method: "POST", target: fixedPath(path), body });
-  return finish(response.data);
+/** POST a sync body, record it in the write log, and return Trakt's answer with the log receipt. */
+const postSync = async (
+  context: JournalContext,
+  tool: string,
+  path: string,
+  body: unknown,
+  plan: (response: unknown, sentAt: { start: number; end: number }) => PlanResult,
+) => {
+  const { response, log } = await journaledRequest(context, {
+    tool,
+    request: { method: "POST", target: fixedPath(path), body },
+    plan: (answer, sentAt) => plan(answer.data, sentAt),
+  });
+  return withLog(finish(response.data), log);
 };
+
+const irreversible = (reason: string) => (): PlanResult => ({ undo: null, reason });
 
 // ── Watchlist ──────────────────────────────────────────────────────────────
 
@@ -72,7 +87,10 @@ export const watchlistAdd = writeTool(
     }),
     idempotent: true,
   },
-  async (context, input) => postSync(context, "/sync/watchlist", buildSyncBody(input, MEDIA_BUCKETS, { notes: true })),
+  async (context, input) => {
+    const body = buildSyncBody(input, MEDIA_BUCKETS, { notes: true });
+    return postSync(context, "watchlist.add", "/sync/watchlist", body, (data) => planWatchlistAdd(body, data));
+  },
 );
 
 export const watchlistRemove = destructiveTool(
@@ -86,7 +104,10 @@ export const watchlistRemove = destructiveTool(
       episodes: array(idItem("episode")).optional(),
     }),
   },
-  async (context, input) => postSync(context, "/sync/watchlist/remove", buildSyncBody(input, MEDIA_BUCKETS, {})),
+  async (context, input) => {
+    const body = buildSyncBody(input, MEDIA_BUCKETS, {});
+    return postSync(context, "watchlist.remove", "/sync/watchlist/remove", body, (data) => planWatchlistRemove(body, data));
+  },
 );
 
 // ── Ratings ────────────────────────────────────────────────────────────────
@@ -124,8 +145,10 @@ export const ratingsAdd = writeTool(
     }),
     idempotent: true,
   },
-  async (context, input) =>
-    postSync(context, "/sync/ratings", buildSyncBody(input, MEDIA_BUCKETS, { rating: "required", ratedAt: true })),
+  async (context, input) => {
+    const body = buildSyncBody(input, MEDIA_BUCKETS, { rating: "required", ratedAt: true });
+    return postSync(context, "ratings.add", "/sync/ratings", body, (data) => planRatingsAdd(body, data));
+  },
 );
 
 export const ratingsRemove = destructiveTool(
@@ -139,7 +162,8 @@ export const ratingsRemove = destructiveTool(
       episodes: array(idItem("episode")).optional(),
     }),
   },
-  async (context, input) => postSync(context, "/sync/ratings/remove", buildSyncBody(input, MEDIA_BUCKETS, {})),
+  async (context, input) =>
+    postSync(context, "ratings.remove", "/sync/ratings/remove", buildSyncBody(input, MEDIA_BUCKETS, {}), irreversible(RATINGS_REMOVE_REASON)),
 );
 
 // ── History ────────────────────────────────────────────────────────────────
@@ -222,12 +246,10 @@ export const historyAdd = writeTool(
       `Record plays of individual movies and individual episodes by explicit IDs, at most ${MAX_HISTORY_ITEMS} per call. Address an episode by its own IDs, or by show IDs plus season and episode numbers; every show must list its seasons and every season its episodes. A whole show or season is never accepted. Trakt does not de-duplicate: adding the same play twice records two plays, so check history.get first when unsure.`,
     input: object(historyInput(true)),
   },
-  async (context, input) =>
-    postSync(
-      context,
-      "/sync/history",
-      buildSyncBody(input, HISTORY_BUCKETS, { watchedAt: true, showSeasons: true, explicitEpisodes: true, maxItems: MAX_HISTORY_ITEMS }),
-    ),
+  async (context, input) => {
+    const body = buildSyncBody(input, HISTORY_BUCKETS, { watchedAt: true, showSeasons: true, explicitEpisodes: true, maxItems: MAX_HISTORY_ITEMS });
+    return postSync(context, "history.add", "/sync/history", body, (data, sentAt) => planHistoryAdd(body, data, sentAt));
+  },
 );
 
 export const historyRemove = destructiveTool(
@@ -247,6 +269,7 @@ export const historyRemove = destructiveTool(
   async (context, input) =>
     postSync(
       context,
+      "history.remove",
       "/sync/history/remove",
       buildSyncBody(
         input,
@@ -254,6 +277,7 @@ export const historyRemove = destructiveTool(
         { showSeasons: true, explicitEpisodes: true, maxItems: MAX_HISTORY_ITEMS },
         { historyIds: input.historyIds ?? [] },
       ),
+      irreversible(HISTORY_REMOVE_REASON),
     ),
 );
 

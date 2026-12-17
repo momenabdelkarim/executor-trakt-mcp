@@ -10,6 +10,8 @@ import { UNTRUSTED_NOTICE, cleanText, compact, finish, hideInlineSpoilers, wrapU
 import { enumOf, integer, limitSchema, mediaIdSchema, pageSchema, positiveId } from "../schemas.js";
 import { integerInRange, joinPath, mediaId, oneOf, positiveSafeInteger, traktPath, type TraktPath } from "../validation.js";
 import { fixedPath, isRecord, paging } from "./common.js";
+import { COMMENT_DELETE_REASON } from "../journal/plans.js";
+import { journaledRequest, withLog } from "../journal/record.js";
 
 const SORTS = ["newest", "oldest", "likes", "replies", "highest", "lowest", "plays"] as const;
 
@@ -122,12 +124,17 @@ export const commentsDelete = destructiveTool(
   },
   async (context, input) => {
     const id = positiveSafeInteger(input.id, "id");
-    const response = await traktRequest(context, {
-      method: "DELETE",
-      target: traktPath`/comments/${id}/`,
-      unauthorizedMeaning: "only the comment's author can delete it (or the Trakt sign-in has expired).",
+    const { response, log } = await journaledRequest(context, {
+      tool: "comments.delete",
+      request: {
+        method: "DELETE",
+        target: traktPath`/comments/${id}/`,
+        unauthorizedMeaning: "only the comment's author can delete it (or the Trakt sign-in has expired).",
+      },
+      plan: () => ({ undo: null, reason: COMMENT_DELETE_REASON }),
+      summarize: (answer) => ({ status: answer.status }),
     });
-    return finish({ deleted: true, id, status: response.status });
+    return withLog(finish({ deleted: true, id, status: response.status }), log);
   },
 );
 

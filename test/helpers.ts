@@ -6,6 +6,7 @@
  */
 import { Effect, Schema } from "effect";
 import { tools } from "../src/tools/index.js";
+import { TestSql } from "./sqlite.js";
 
 /** Sealed-handle stand-ins, shaped like Executor's `exsec_` handles. Not real credentials. */
 export const FAKE_TOKEN_HANDLE = "exsec2_test_oauth_handle";
@@ -18,6 +19,7 @@ export interface NativeOperation {
   readonly description?: string;
   readonly annotations?: Record<string, unknown>;
   readonly input: Schema.Decoder<unknown>;
+  readonly output?: Schema.Decoder<unknown>;
   readonly approval?: (context: { toolName: string; toolInput: unknown; signal: AbortSignal }) => Effect.Effect<string, unknown>;
   readonly run: (context: unknown, input: unknown) => Effect.Effect<unknown, unknown>;
 }
@@ -99,8 +101,17 @@ export function paginationHeaders(page: number, limit: number, pageCount: number
   };
 }
 
-/** A mocked tool context with a queue of canned responses and a record of every request. */
-export function mockContext(options: { apiKeyHeaders?: Record<string, string>; authHeaders?: Record<string, string> } = {}) {
+/** The Executor account ID of the mocked Trakt OAuth account (partitions the write log). */
+export const FAKE_ACCOUNT_ID = "acc_test_trakt_oauth";
+
+/**
+ * A mocked tool context with a queue of canned responses, a record of every request, and an
+ * in-memory app SQLite built from `migrations/` (shared across mocks when `db` is passed).
+ */
+export function mockContext(
+  options: { apiKeyHeaders?: Record<string, string>; authHeaders?: Record<string, string>; db?: TestSql; accountId?: string } = {},
+) {
+  const db = options.db ?? new TestSql();
   const requests: RecordedRequest[] = [];
   const queue: Responder[] = [];
   const controller = new AbortController();
@@ -122,7 +133,10 @@ export function mockContext(options: { apiKeyHeaders?: Record<string, string>; a
     signal: controller.signal,
     user: {
       accounts: {
-        trakt: { headers: () => options.authHeaders ?? { authorization: `Bearer ${FAKE_TOKEN_HANDLE}` } },
+        trakt: {
+          id: options.accountId ?? FAKE_ACCOUNT_ID,
+          headers: () => options.authHeaders ?? { authorization: `Bearer ${FAKE_TOKEN_HANDLE}` },
+        },
         traktApiKey: { headers: () => options.apiKeyHeaders ?? { "trakt-api-key": FAKE_CLIENT_ID_HANDLE } },
       },
     },
@@ -131,6 +145,7 @@ export function mockContext(options: { apiKeyHeaders?: Record<string, string>; a
     context,
     controller,
     requests,
+    db,
     /** Queue responses for the next requests, in order. */
     respond(...responders: Responder[]) {
       queue.push(...responders);
@@ -154,14 +169,57 @@ export interface ToolOutput {
   readonly pagination?: { page: number; limit: number; pageCount?: number; itemCount?: number };
   readonly truncated?: boolean;
   readonly notice?: string;
+  readonly historyLog?: {
+    readonly entryId?: string;
+    readonly reversible?: boolean;
+    readonly undoRequiresApproval?: boolean;
+    readonly irreversibleReason?: string;
+    readonly undoNote?: string;
+    readonly error?: string;
+  };
 }
 
-/** Decode input and run a tool against a mock context. Rejects with the handler's own error. */
+/**
+ * The context a handler gets: queries see read-only SQL, mutations writable SQL, and both refuse
+ * statements once the call's signal has aborted, as Executor's `ctx.sql` does.
+ */
+export function contextFor(op: NativeOperation, mock: MockContext): unknown {
+  const signal = mock.controller.signal;
+  return { ...mock.context, sql: op.kind === "query" ? mock.db.reader(signal) : mock.db.bind(signal) };
+}
+
+/** Drop `undefined` object entries (and turn array holes into `null`), as Executor does first. */
+function withoutUndefined(value: unknown): unknown {
+  if (Array.isArray(value)) return Array.from(value, (item) => (item === undefined ? null : withoutUndefined(item)));
+  if (typeof value !== "object" || value === null) return value;
+  const prototype = Object.getPrototypeOf(value);
+  if (prototype !== Object.prototype && prototype !== null) return value;
+  return Object.fromEntries(
+    Object.entries(value)
+      .filter(([, item]) => item !== undefined)
+      .map(([key, item]) => [key, withoutUndefined(item)]),
+  );
+}
+
+/**
+ * Decode a handler's result with the tool's declared `output` schema, as Executor's
+ * `decodeToolOutput` does before the caller sees it: fields the schema does not declare are dropped.
+ */
+export function decodeOutput(path: string, output: unknown): unknown {
+  const schema = tool(path).output;
+  const cleaned = withoutUndefined(output);
+  return schema === undefined ? cleaned : Schema.decodeUnknownSync(schema)(cleaned);
+}
+
+/**
+ * Decode input, run a tool against a mock context, and decode its result with the declared output
+ * schema, as Executor does. Rejects with the handler's own error.
+ */
 export async function run(path: string, input: unknown, mock: MockContext): Promise<ToolOutput> {
   const op = tool(path);
   const decoded = Schema.decodeUnknownSync(op.input)(input);
-  const exit = await Effect.runPromiseExit(op.run(mock.context, decoded));
-  if (exit._tag === "Success") return exit.value as ToolOutput;
+  const exit = await Effect.runPromiseExit(op.run(contextFor(op, mock), decoded));
+  if (exit._tag === "Success") return decodeOutput(path, exit.value) as ToolOutput;
   const failure = exit.cause.reasons.find((reason) => reason._tag === "Fail" || reason._tag === "Die");
   if (failure === undefined) throw new Error("operation was interrupted");
   throw failure._tag === "Fail" ? failure.error : failure.defect;
@@ -190,7 +248,7 @@ export function rejectsInput(path: string, input: unknown): boolean {
 
 /** Run a handler with raw input, skipping schema decoding, to test the handler's own validation. */
 export async function runUndecoded(path: string, input: unknown, mock: MockContext): Promise<Error> {
-  const exit = await Effect.runPromiseExit(tool(path).run(mock.context, input));
+  const exit = await Effect.runPromiseExit(tool(path).run(contextFor(tool(path), mock), input));
   if (exit._tag === "Success") throw new Error(`${path} accepted undecoded input it should refuse`);
   const failure = exit.cause.reasons.find((reason) => reason._tag === "Fail" || reason._tag === "Die");
   if (failure === undefined) throw new Error("operation was interrupted");

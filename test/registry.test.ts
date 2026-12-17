@@ -51,6 +51,8 @@ const READ_TOOLS = [
   "comments.movie",
   "comments.show",
   "comments.episode",
+  "historyLog.list",
+  "historyLog.get",
 ] as const;
 
 const ROUTINE_WRITE_TOOLS = [
@@ -74,18 +76,21 @@ const DESTRUCTIVE_TOOLS = [
   "comments.delete",
 ] as const;
 
+/** Approval decided per call by `allowRemoval` (see `undoApproval`). */
+const UNDO_TOOLS = ["historyLog.undo"] as const;
+
 const tools = allTools();
 
 describe("tool registry", () => {
-  it("publishes exactly 59 tools: 44 reads, 9 routine writes, 6 destructive", () => {
-    expect(READ_TOOLS).toHaveLength(44);
+  it("publishes exactly 62 tools: 46 reads, 9 routine writes, 6 destructive, 1 undo", () => {
+    expect(READ_TOOLS).toHaveLength(46);
     expect(ROUTINE_WRITE_TOOLS).toHaveLength(9);
     expect(DESTRUCTIVE_TOOLS).toHaveLength(6);
-    expect(tools.size).toBe(59);
-    expect([...tools.keys()].sort()).toEqual([...READ_TOOLS, ...ROUTINE_WRITE_TOOLS, ...DESTRUCTIVE_TOOLS].sort());
+    expect(tools.size).toBe(62);
+    expect([...tools.keys()].sort()).toEqual([...READ_TOOLS, ...ROUTINE_WRITE_TOOLS, ...DESTRUCTIVE_TOOLS, ...UNDO_TOOLS].sort());
   });
 
-  it("groups tools into 15 titled routers", () => {
+  it("groups tools into 16 titled routers", () => {
     const root = rootRouter();
     expect(Object.keys(root.children)).toEqual([
       "search",
@@ -103,6 +108,7 @@ describe("tool registry", () => {
       "user",
       "playback",
       "comments",
+      "historyLog",
     ]);
     for (const child of Object.values(root.children)) {
       expect(child.kind).toBe("router");
@@ -122,7 +128,7 @@ describe("tool registry", () => {
 
   it("makes reads queries and every write a mutation", () => {
     for (const path of READ_TOOLS) expect(tools.get(path)?.kind, path).toBe("query");
-    for (const path of [...ROUTINE_WRITE_TOOLS, ...DESTRUCTIVE_TOOLS]) expect(tools.get(path)?.kind, path).toBe("mutation");
+    for (const path of [...ROUTINE_WRITE_TOOLS, ...DESTRUCTIVE_TOOLS, ...UNDO_TOOLS]) expect(tools.get(path)?.kind, path).toBe("mutation");
   });
 
   it("exports a defineApp default with both user accounts", () => {
@@ -152,7 +158,15 @@ describe("approval policy", () => {
     for (const path of READ_TOOLS) expect(tools.get(path)?.approval, path).toBeUndefined();
   });
 
-  it("puts user-approval on exactly the six destructive tools", async () => {
+  it("asks for approval on historyLog.undo exactly when allowRemoval is true", async () => {
+    expect(tools.get("historyLog.undo")?.approval).toBeTypeOf("function");
+    expect(await approvalOf("historyLog.undo", { id: "x" })).toBe("approved");
+    expect(await approvalOf("historyLog.undo", { id: "x", allowRemoval: false })).toBe("approved");
+    expect(await approvalOf("historyLog.undo", { id: "x", allowRemoval: true })).toBe("user-approval");
+    expect(tools.get("historyLog.undo")?.annotations).toMatchObject({ readOnlyHint: false, destructiveHint: true });
+  });
+
+  it("puts user-approval (for any input) on exactly the six destructive tools", async () => {
     const needingApproval: string[] = [];
     for (const path of tools.keys()) {
       if ((await approvalOf(path, {})) === "user-approval") needingApproval.push(path);

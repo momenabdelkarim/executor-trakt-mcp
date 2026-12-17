@@ -6,6 +6,8 @@ import { finish } from "../sanitize.js";
 import { dateTimeSchema, enumOf, limitSchema, pageSchema, positiveId } from "../schemas.js";
 import { isoDateTime, joinPath, oneOf, positiveSafeInteger, traktPath } from "../validation.js";
 import { fixedPath, getResult, isRecord, paging } from "./common.js";
+import { PLAYBACK_REMOVE_REASON } from "../journal/plans.js";
+import { journaledRequest, withLog } from "../journal/record.js";
 
 /**
  * Only the parts of `/users/settings` an agent needs. Connections, sharing text, UUIDs and any
@@ -100,8 +102,13 @@ export const playbackRemove = destructiveTool(
   },
   async (context, input) => {
     const id = positiveSafeInteger(input.id, "id");
-    const response = await traktRequest(context, { method: "DELETE", target: traktPath`/sync/playback/${id}` });
-    return finish({ removed: true, id, status: response.status });
+    const { response, log } = await journaledRequest(context, {
+      tool: "playback.remove",
+      request: { method: "DELETE", target: traktPath`/sync/playback/${id}` },
+      plan: () => ({ undo: null, reason: PLAYBACK_REMOVE_REASON }),
+      summarize: (answer) => ({ status: answer.status }),
+    });
+    return withLog(finish({ removed: true, id, status: response.status }), log);
   },
 );
 

@@ -12,6 +12,8 @@ import { buildSyncBody } from "../sync.js";
 import { joinPath, listId, oneOf, traktPath, userSlug, userText } from "../validation.js";
 import { extendedFull, fixedPath, fullSchema, isRecord, paging } from "./common.js";
 import { idItem, notedItem } from "./items.js";
+import { planListAddItems, planListCreate, planListRemoveItems } from "../journal/plans.js";
+import { journaledRequest, withLog } from "../journal/record.js";
 
 const ITEM_TYPES = ["movie", "show", "season", "episode", "person"] as const;
 const LIST_SORT = [
@@ -103,6 +105,12 @@ export const listsItems = readTool(
   },
 );
 
+/** What to keep of a created list: its IDs, name and privacy. */
+function listSummary(data: unknown): unknown {
+  if (!isRecord(data)) return null;
+  return { ids: data.ids, name: data.name, privacy: data.privacy };
+}
+
 export const listsCreate = writeTool(
   {
     title: "Create a list",
@@ -127,8 +135,13 @@ export const listsCreate = writeTool(
     if (input.allowComments !== undefined) body.allow_comments = input.allowComments;
     if (input.sortBy !== undefined) body.sort_by = oneOf(input.sortBy, LIST_SORT, "sortBy");
     if (input.sortHow !== undefined) body.sort_how = oneOf(input.sortHow, SORT_HOW, "sortHow");
-    const response = await traktRequest(context, { method: "POST", target: fixedPath("/users/me/lists"), body });
-    return finish(response.data);
+    const { response, log } = await journaledRequest(context, {
+      tool: "lists.create",
+      request: { method: "POST", target: fixedPath("/users/me/lists"), body },
+      plan: (answer) => planListCreate(answer.data),
+      summarize: (answer) => listSummary(answer.data),
+    });
+    return withLog(finish(response.data), log);
   },
 );
 
@@ -147,12 +160,14 @@ export const listsAddItems = writeTool(
     idempotent: true,
   },
   async (context, input) => {
-    const response = await traktRequest(context, {
-      method: "POST",
-      target: traktPath`/users/me/lists/${listId(input.list)}/items`,
-      body: buildSyncBody(input, LIST_BUCKETS, { notes: true }),
+    const list = listId(input.list);
+    const body = buildSyncBody(input, LIST_BUCKETS, { notes: true });
+    const { response, log } = await journaledRequest(context, {
+      tool: "lists.addItems",
+      request: { method: "POST", target: traktPath`/users/me/lists/${list}/items`, body },
+      plan: (answer) => planListAddItems(list, body, answer.data),
     });
-    return finish(response.data);
+    return withLog(finish(response.data), log);
   },
 );
 
@@ -169,12 +184,14 @@ export const listsRemoveItems = destructiveTool(
     }),
   },
   async (context, input) => {
-    const response = await traktRequest(context, {
-      method: "POST",
-      target: traktPath`/users/me/lists/${listId(input.list)}/items/remove`,
-      body: buildSyncBody(input, LIST_BUCKETS, {}),
+    const list = listId(input.list);
+    const body = buildSyncBody(input, LIST_BUCKETS, {});
+    const { response, log } = await journaledRequest(context, {
+      tool: "lists.removeItems",
+      request: { method: "POST", target: traktPath`/users/me/lists/${list}/items/remove`, body },
+      plan: (answer) => planListRemoveItems(list, body, answer.data),
     });
-    return finish(response.data);
+    return withLog(finish(response.data), log);
   },
 );
 
