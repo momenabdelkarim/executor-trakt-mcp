@@ -64,9 +64,9 @@ command -v git >/dev/null 2>&1 && git -C "$ROOT" rev-parse --is-inside-work-tree
 }
 # Only tracked files are staged, but 'npm run check' sees every file. Refuse untracked sources so
 # what was checked can never silently differ from what is deployed.
-UNTRACKED="$(git -C "$ROOT" ls-files --others --exclude-standard -- index.ts src migrations)"
+UNTRACKED="$(git -C "$ROOT" ls-files --others --exclude-standard -- index.ts src migrations skills)"
 if [[ -n "$UNTRACKED" ]]; then
-  echo "Untracked files under index.ts, src/ or migrations/ would be checked but not deployed:" >&2
+  echo "Untracked files under index.ts, src/, migrations/ or skills/ would be checked or relied on but not deployed:" >&2
   printf '%s\n' "$UNTRACKED" | sed 's/^/  /' >&2
   echo "Add them with 'git add' (or delete them), then deploy again." >&2
   exit 1
@@ -91,23 +91,27 @@ if [[ "${SKIP_CHECKS:-0}" != "1" ]]; then
 fi
 
 # 3. Stage only an allowlist of git-tracked sources: index.ts, tracked src/**/*.ts, the SQLite
-#    migrations (migrations/NNNN_name.sql, which Executor applies in number order on deploy) and a
-#    generated minimal package.json. Untracked or ignored files are never uploaded, nor are tests,
-#    the lockfile, node_modules or dotfiles. Applied migrations must never be edited or renamed:
-#    Executor refuses a deploy whose migration history changed. Add a new numbered file instead.
+#    migrations (migrations/NNNN_name.sql, which Executor applies in number order on deploy), the
+#    packaged agent skills (skills/<name>/SKILL.md and their text files, which defineApp loads
+#    because index.ts declares no explicit `skills`) and a generated minimal package.json.
+#    Untracked or ignored files are never uploaded, nor are tests, the lockfile, node_modules or
+#    dotfiles (any path component starting with '.', at any depth). Applied migrations must never
+#    be edited or renamed: Executor refuses a deploy whose migration history changed. Add a new
+#    numbered file instead.
 rm -rf "$STAGE"
 mkdir -p "$STAGE"
 staged=0
 while IFS= read -r -d '' file; do
   case "$file" in
-    index.ts|src/*.ts|migrations/*.sql) ;;
+    .*|*/.*) continue ;;  # no dotfiles or files in hidden directories, at any depth
+    index.ts|src/*.ts|migrations/*.sql|skills/*/*) ;;
     *) continue ;;
   esac
   [[ -f "$file" && ! -L "$file" ]] || { echo "Refusing to stage $file: not a regular file." >&2; exit 1; }
   mkdir -p "$STAGE/$(dirname "$file")"
   cp "$file" "$STAGE/$file"
   staged=$((staged + 1))
-done < <(git -C "$ROOT" ls-files -z -- index.ts 'src/*.ts' 'migrations/*.sql')
+done < <(git -C "$ROOT" ls-files -z -- index.ts 'src/*.ts' 'migrations/*.sql' 'skills/*/*')
 if [[ ! -f "$STAGE/index.ts" || "$staged" -lt 2 ]]; then
   echo "Nothing to deploy: index.ts and src/*.ts must be tracked by git." >&2
   exit 1
@@ -121,8 +125,8 @@ node -e '
   const out = { name: p.name, version: p.version, private: true, type: "module", dependencies: { apps: p.dependencies.apps } };
   require("fs").writeFileSync(process.argv[1], JSON.stringify(out, null, 2) + "\n");
 ' "$STAGE/package.json"
-if [[ -n "$(git -C "$ROOT" status --porcelain -- index.ts src migrations)" ]]; then
-  echo "Note: index.ts, src/ or migrations/ has uncommitted changes; the working-tree content of tracked files is deployed." >&2
+if [[ -n "$(git -C "$ROOT" status --porcelain -- index.ts src migrations skills)" ]]; then
+  echo "Note: index.ts, src/, migrations/ or skills/ has uncommitted changes; the working-tree content of tracked files is deployed." >&2
 fi
 
 # 4. Create the app once, then deploy (build and activate) the staged source.

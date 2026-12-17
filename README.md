@@ -202,7 +202,7 @@ EXECUTOR_ORG=<your-org> ./deploy.sh             # first deploy: creates the app 
 The organization is required: set `EXECUTOR_ORG` or pass `--org`; `./deploy.sh --help` shows the usage. `deploy.sh` does four things:
 1. Checks that `executor apps framework` reports the pinned `apps` version.
 2. Runs `npm run check`, because Executor's build does not type-check.
-3. Stages an allowlist into `.deploy/`: `index.ts`, the git-tracked `src/**/*.ts` files and `migrations/*.sql` (from `git ls-files`), plus a generated minimal `package.json`. Untracked or ignored files, tests, the lockfile, `node_modules` and dotfiles are never uploaded. It refuses to deploy without migrations, and refuses while any file under `src/` or `migrations/` is untracked (`git add` or delete it first), since `npm run check` would test it but the deploy would leave it out.
+3. Stages an allowlist into `.deploy/`: `index.ts`, the git-tracked `src/**/*.ts` files, `migrations/*.sql` and the agent skill files under `skills/<name>/` (from `git ls-files`), plus a generated minimal `package.json`. Untracked or ignored files, tests, the lockfile, `node_modules` and dotfiles are never uploaded. It refuses to deploy without migrations, and refuses while any file under `src/`, `migrations/` or `skills/` is untracked (`git add` or delete it first), since `npm run check` would test it but the deploy would leave it out.
 4. Runs:
 
 ```bash
@@ -339,6 +339,7 @@ src/journal/plans.ts     how each write is reversed, from what was sent and what
 src/journal/record.ts    journaledRequest: send a write and log it (best effort)
 src/journal/undo.ts      historyLog.undo: checks, prepare, claim, one reversing request
 migrations/*.sql         the app's SQLite schema, applied by Executor in number order
+skills/trakt/SKILL.md    agent skill: what Trakt is for and how to use it (loaded by defineApp)
 src/tools/*.ts           the tool groups and the root router (with agent instructions)
 test/*.test.ts           Vitest suite
 deploy.sh                stage + create/deploy with the Executor CLI
