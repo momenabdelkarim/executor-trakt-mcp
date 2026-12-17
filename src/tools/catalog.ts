@@ -26,7 +26,12 @@ function catalogTools(kind: Kind) {
       input: object({ id: idSchema(kind), full: fullSchema(true) }),
     },
     async (context, input) =>
-      getResult(context, joinPath(fixedPath(`/${kind}`), traktPath`/${mediaId(input.id)}`), { extended: extendedFull(input.full, true) }),
+      getResult(
+        context,
+        joinPath(fixedPath(`/${kind}`), traktPath`/${mediaId(input.id)}`),
+        { extended: extendedFull(input.full, true) },
+        { compact: { rootKind: label } },
+      ),
   );
 
   const chart = (name: "trending" | "popular" | "anticipated", title: string, description: string) =>
@@ -38,11 +43,12 @@ function catalogTools(kind: Kind) {
       },
       async (context, input) => {
         const { page, limit } = paging(input);
-        return getResult(context, fixedPath(`/${kind}/${name}`), {
-          page,
-          limit,
-          extended: extendedFull(input.full, false),
-        });
+        return getResult(
+          context,
+          fixedPath(`/${kind}/${name}`),
+          { page, limit, extended: extendedFull(input.full, false) },
+          { compact: { rootKind: label } },
+        );
       },
     );
 
@@ -72,11 +78,12 @@ function catalogTools(kind: Kind) {
     },
     async (context, input) => {
       const { page, limit } = paging(input);
-      return getResult(context, joinPath(fixedPath(`/${kind}`), traktPath`/${mediaId(input.id)}/related`), {
-        page,
-        limit,
-        extended: extendedFull(input.full, false),
-      });
+      return getResult(
+        context,
+        joinPath(fixedPath(`/${kind}`), traktPath`/${mediaId(input.id)}/related`),
+        { page, limit, extended: extendedFull(input.full, false) },
+        { compact: { rootKind: label } },
+      );
     },
   );
 

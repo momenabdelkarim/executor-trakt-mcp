@@ -1,13 +1,16 @@
 /**
  * The one place that talks to api.trakt.tv. It sets Trakt's required headers on every request,
  * renders credentials only through the accounts' declared placements, refuses any URL that is
- * not exactly the expected api.trakt.tv path, maps error statuses to safe messages, and handles
- * HTTP 429 without ever retrying a mutating request.
+ * not exactly the expected api.trakt.tv path, never follows redirects, reads bodies under a
+ * streaming byte cap, maps error statuses to fixed messages built only from allowlisted
+ * structured fields (never upstream text), and handles HTTP 429 without ever retrying a
+ * mutating request.
  */
 import { ProviderError } from "apps";
 import {
+  MAX_ERROR_BODY_BYTES,
   MAX_GET_RETRY_WAIT_SECONDS,
-  MAX_RESPONSE_CHARS,
+  MAX_RESPONSE_BYTES,
   TRAKT_API_ORIGIN,
   TRAKT_API_VERSION,
   USER_AGENT,
@@ -165,29 +168,94 @@ const discard = async (response: Response): Promise<void> => {
   }
 };
 
-/** Short, cleaned text from a documented field of Trakt's error body, when there is one. */
-const upstreamDetail = (body: unknown): string | undefined => {
-  if (typeof body !== "object" || body === null) return undefined;
-  const record = body as Record<string, unknown>;
-  for (const key of ["error_description", "error", "message"]) {
-    const value = record[key];
-    if (typeof value === "string" && value.trim() !== "") {
-      const cleaned = value.replace(/[\u0000-\u001F\u007F-\u009F\u200B-\u200F\u202A-\u202E\u2066-\u2069]/g, " ").trim();
-      return cleaned.length > 200 ? `${cleaned.slice(0, 199)}…` : cleaned;
-    }
+/** The body was larger than the cap; reading stopped there. */
+class BodyTooLargeError extends Error {
+  override name = "BodyTooLargeError";
+}
+
+/**
+ * Read a response body as UTF-8 text, stopping (and cancelling the stream) as soon as more than
+ * `maxBytes` arrive, so an oversized body is never buffered whole. A declared `Content-Length`
+ * above the cap is refused before reading anything.
+ */
+export async function readBodyCapped(response: Response, maxBytes: number): Promise<string> {
+  const declared = response.headers.get("content-length");
+  if (declared !== null && /^[0-9]{1,15}$/.test(declared.trim()) && Number(declared) > maxBytes) {
+    await discard(response);
+    throw new BodyTooLargeError(`body exceeds ${maxBytes} bytes`);
   }
-  return undefined;
-};
+  const reader = response.body?.getReader();
+  if (reader === undefined) return "";
+  const chunks: Uint8Array[] = [];
+  let total = 0;
+  try {
+    for (;;) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      total += value.byteLength;
+      if (total > maxBytes) {
+        try {
+          await reader.cancel();
+        } catch {
+          // Already failed or closed; nothing more is read either way.
+        }
+        throw new BodyTooLargeError(`body exceeds ${maxBytes} bytes`);
+      }
+      chunks.push(value);
+    }
+  } finally {
+    reader.releaseLock();
+  }
+  const bytes = new Uint8Array(total);
+  let offset = 0;
+  for (const chunk of chunks) {
+    bytes.set(chunk, offset);
+    offset += chunk.byteLength;
+  }
+  return new TextDecoder("utf-8").decode(bytes);
+}
 
 const readErrorBody = async (response: Response): Promise<unknown> => {
   try {
-    const text = await response.text();
-    if (text === "" || text.length > 16_384) return undefined;
+    const text = await readBodyCapped(response, MAX_ERROR_BODY_BYTES);
+    if (text.trim() === "") return undefined;
     return JSON.parse(text) as unknown;
   } catch {
     return undefined;
   }
 };
+
+/**
+ * Error codes Trakt (and its OAuth layer) is documented to return in an `error` field. Only an
+ * exact match is ever repeated to the agent; any other upstream text is dropped, because error
+ * bodies can echo credentials or carry text an attacker controls.
+ */
+const ALLOWLISTED_ERROR_CODES: ReadonlySet<string> = new Set([
+  "invalid_request",
+  "invalid_client",
+  "invalid_grant",
+  "invalid_token",
+  "invalid_scope",
+  "unauthorized_client",
+  "unsupported_grant_type",
+  "access_denied",
+  "server_error",
+  "temporarily_unavailable",
+  "not_found",
+  "validation_failed",
+  "rate_limit_exceeded",
+  "vip_only",
+  "account_limit_exceeded",
+  "locked_account",
+  "deactivated_account",
+]);
+
+/** The allowlisted Trakt error code in an error body, if there is one. */
+export function allowlistedErrorCode(body: unknown): string | undefined {
+  if (typeof body !== "object" || body === null) return undefined;
+  const code = (body as { error?: unknown }).error;
+  return typeof code === "string" && ALLOWLISTED_ERROR_CODES.has(code) ? code : undefined;
+}
 
 const STATUS_MESSAGES: Readonly<Record<number, string>> = {
   400: "Trakt rejected the request as malformed (HTTP 400). Check the input.",
@@ -202,7 +270,16 @@ const STATUS_MESSAGES: Readonly<Record<number, string>> = {
   426: "This action requires Trakt VIP (HTTP 426).",
 };
 
-/** Map a failed response to a thrown error. */
+/** A generic category for a status without a specific message. */
+const statusCategory = (status: number): string =>
+  status >= 400 && status < 500 ? "client error" : status >= 300 && status < 400 ? "redirect" : "unexpected status";
+
+/**
+ * Map a failed response to a thrown error. The message is built only from the status code, a
+ * fixed per-status text, the route template, and allowlisted structured fields: an `error`
+ * code from `ALLOWLISTED_ERROR_CODES`, a well-formed 409 `expires_at`, and `Retry-After`.
+ * Free text from the body (`error_description`, `message`, …) is never included.
+ */
 async function statusError(response: Response, request: TraktRequest): Promise<Error> {
   const { status } = response;
   if (status === 401) {
@@ -221,24 +298,31 @@ async function statusError(response: Response, request: TraktRequest): Promise<E
     await discard(response);
     return new ProviderError({ reason: "unavailable", status });
   }
+  const retryAfter = parseRetryAfter(response.headers.get("retry-after"));
   const body = await readErrorBody(response);
-  let message = STATUS_MESSAGES[status] ?? `Trakt answered HTTP ${status}.`;
+  let message = STATUS_MESSAGES[status] ?? `Trakt answered HTTP ${status} (${statusCategory(status)}).`;
   if (status === 409 && typeof body === "object" && body !== null) {
     const expiresAt = (body as { expires_at?: unknown }).expires_at;
-    if (typeof expiresAt === "string" && Number.isFinite(Date.parse(expiresAt))) {
+    if (typeof expiresAt === "string" && expiresAt.length <= 40 && Number.isFinite(Date.parse(expiresAt))) {
       message += ` A check-in is already in progress until ${new Date(expiresAt).toISOString()}.`;
     }
   }
-  const detail = upstreamDetail(body);
-  if (detail !== undefined) message += ` Trakt said: ${detail}`;
-  return new TraktApiError(`${message} (${request.method} ${request.target.route})`, status, request.method, request.target.route);
+  const code = allowlistedErrorCode(body);
+  if (code !== undefined) message += ` Trakt error code: ${code}.`;
+  if (retryAfter !== undefined) message += ` Retry after ${retryAfter} s.`;
+  return new TraktApiError(`${message} (${request.method} ${request.target.route})`, status, request.method, request.target.route, code);
 }
 
 async function readJson(response: Response, request: TraktRequest): Promise<unknown> {
-  if (response.status === 204) return null;
-  const text = await response.text();
-  if (text.trim() === "") return null;
-  if (text.length > MAX_RESPONSE_CHARS) {
+  if (response.status === 204) {
+    await discard(response);
+    return null;
+  }
+  let text: string;
+  try {
+    text = await readBodyCapped(response, MAX_RESPONSE_BYTES);
+  } catch (error) {
+    if (!(error instanceof BodyTooLargeError)) throw error;
     throw new TraktApiError(
       `Trakt's response was too large to process (${request.method} ${request.target.route}). Ask for a smaller page.`,
       response.status,
@@ -246,6 +330,7 @@ async function readJson(response: Response, request: TraktRequest): Promise<unkn
       request.target.route,
     );
   }
+  if (text.trim() === "") return null;
   try {
     return JSON.parse(text) as unknown;
   } catch {
@@ -258,6 +343,10 @@ async function readJson(response: Response, request: TraktRequest): Promise<unkn
   }
 }
 
+/** A redirect, followed or not: `redirect: "manual"` yields a 3xx or an opaque redirect. */
+export const isRedirect = (response: Response): boolean =>
+  response.type === "opaqueredirect" || (response.status >= 300 && response.status < 400);
+
 /**
  * Send one request to Trakt. A GET that gets HTTP 429 with a short Retry-After is retried once;
  * every other 429, and every 429 on POST or DELETE, throws `TraktRateLimitedError`.
@@ -268,11 +357,22 @@ export async function traktRequest(context: TraktHttpContext, request: TraktRequ
     method: request.method,
     headers: traktHeaders(context),
     signal: context.signal,
+    // Never follow a redirect: credentials must not be replayed to any other URL.
+    redirect: "manual",
   };
   if (request.body !== undefined) init.body = JSON.stringify(request.body);
 
   for (let attempt = 0; ; attempt += 1) {
     const response = await context.fetch(url, init);
+    if (isRedirect(response)) {
+      await discard(response);
+      throw new TraktApiError(
+        `Trakt answered with an unexpected redirect (HTTP ${response.status}); it was not followed. (${request.method} ${request.target.route})`,
+        response.status,
+        request.method,
+        request.target.route,
+      );
+    }
     if (response.status === 429) {
       const retryAfter = parseRetryAfter(response.headers.get("retry-after"));
       const bucket = parseRateLimitBucket(response.headers.get("x-ratelimit"));

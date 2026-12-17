@@ -72,6 +72,8 @@ export interface RecordedRequest {
   readonly method: string;
   readonly headers: Record<string, string>;
   readonly body: unknown;
+  /** The fetch redirect mode the client asked for. */
+  readonly redirect: RequestRedirect | undefined;
 }
 
 export type Responder = Response | ((request: RecordedRequest) => Response | Promise<Response>);
@@ -109,7 +111,7 @@ export function mockContext(options: { apiKeyHeaders?: Record<string, string>; a
       headers[key] = value;
     });
     const body = typeof init.body === "string" ? (JSON.parse(init.body) as unknown) : undefined;
-    const request: RecordedRequest = { url, method: init.method ?? "GET", headers, body };
+    const request: RecordedRequest = { url, method: init.method ?? "GET", headers, body, redirect: init.redirect };
     requests.push(request);
     const next = queue.shift();
     if (next === undefined) throw new Error(`Unexpected request: ${request.method} ${url.href}`);

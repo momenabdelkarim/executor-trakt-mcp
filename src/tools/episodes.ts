@@ -26,9 +26,12 @@ export const seasonsList = readTool(
     const extended = [input.full === true ? "full" : undefined, input.withEpisodes === true ? "episodes" : undefined]
       .filter((part): part is string => part !== undefined)
       .join(",");
-    return getResult(context, traktPath`/shows/${mediaId(input.id)}/seasons`, {
-      extended: extended === "" ? undefined : extended,
-    });
+    return getResult(
+      context,
+      traktPath`/shows/${mediaId(input.id)}/seasons`,
+      { extended: extended === "" ? undefined : extended },
+      { compact: { rootKind: "season" } },
+    );
   },
 );
 
@@ -39,9 +42,12 @@ export const seasonEpisodes = readTool(
     input: object({ id: showId, season: seasonNumber, full: fullSchema(true) }),
   },
   async (context, input) =>
-    getResult(context, traktPath`/shows/${mediaId(input.id)}/seasons/${season(input.season)}`, {
-      extended: extendedFull(input.full, true),
-    }),
+    getResult(
+      context,
+      traktPath`/shows/${mediaId(input.id)}/seasons/${season(input.season)}`,
+      { extended: extendedFull(input.full, true) },
+      { compact: { rootKind: "episode" } },
+    ),
 );
 
 const episodeInput = object({ id: showId, season: seasonNumber, episode: episodeNumber });
@@ -54,7 +60,8 @@ export const episodeGet = readTool(
     description: "Details for one episode: title, IDs, overview, air date, runtime and rating.",
     input: object({ id: showId, season: seasonNumber, episode: episodeNumber, full: fullSchema(true) }),
   },
-  async (context, input) => getResult(context, episodePath(input), { extended: extendedFull(input.full, true) }),
+  async (context, input) =>
+    getResult(context, episodePath(input), { extended: extendedFull(input.full, true) }, { compact: { rootKind: "episode" } }),
 );
 
 export const episodeRatings = readTool(

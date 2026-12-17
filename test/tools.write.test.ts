@@ -1,6 +1,6 @@
 /** Routine writes: exact request bodies, no social sharing, explicit IDs only, bounded batches. */
 import { describe, expect, it } from "vitest";
-import { emptyResponse, jsonResponse, mockContext, rejectsInput, run, runError, runUndecoded } from "./helpers.js";
+import { emptyResponse, inputJsonSchema, jsonResponse, mockContext, rejectsInput, run, runError, runUndecoded } from "./helpers.js";
 
 /** Run a write tool against one canned response; return the request and the result. */
 async function write(path: string, input: unknown, data: unknown = {}, status = 201) {
@@ -149,16 +149,68 @@ describe("history.add", () => {
     expect(rejectsInput("history.add", { movies: [{ ids: { trakt: 1 }, watchedAt: "2026-12-01" }] })).toBe(true);
   });
 
-  it("caps one call at 100 items including nested episodes", async () => {
+  it("caps one call at 25 plays, counting enumerated episodes, at the schema and in code", async () => {
     const mock = mockContext();
-    const episodes = Array.from({ length: 100 }, (_, index) => ({ number: index + 1 }));
-    const error = await runError("history.add", { shows: [{ ids: { trakt: 1 }, seasons: [{ number: 1, episodes }] }] }, mock);
-    expect(error.message).toMatch(/at most 100 items/);
-    const movies = Array.from({ length: 101 }, (_, index) => ({ ids: { trakt: index + 1 } }));
-    expect((await runError("history.add", { movies }, mock)).message).toMatch(/at most 100 items/);
+    const episodes = Array.from({ length: 26 }, (_, index) => ({ number: index + 1 }));
+    expect(rejectsInput("history.add", { shows: [{ ids: { trakt: 1 }, seasons: [{ number: 1, episodes }] }] })).toBe(true);
+    expect(
+      (await runUndecoded("history.add", { shows: [{ ids: { trakt: 1 }, seasons: [{ number: 1, episodes }] }] }, mock)).message,
+    ).toMatch(/at most 25 plays/);
+    const movies = Array.from({ length: 26 }, (_, index) => ({ ids: { trakt: index + 1 } }));
+    expect(rejectsInput("history.add", { movies })).toBe(true);
+    expect((await runUndecoded("history.add", { movies }, mock)).message).toMatch(/at most 25 plays/);
+    // Spread over several buckets and seasons, the total still counts.
+    const thirteen = Array.from({ length: 13 }, (_, index) => ({ number: index + 1 }));
+    const split = {
+      shows: [{ ids: { trakt: 1 }, seasons: [{ number: 1, episodes: thirteen }, { number: 2, episodes: thirteen }] }],
+    };
+    expect((await runError("history.add", split, mock)).message).toMatch(/at most 25 plays/);
+    expect(mock.requests).toHaveLength(0);
+  });
+
+  it("accepts exactly 25 enumerated episodes", async () => {
+    const episodes = Array.from({ length: 25 }, (_, index) => ({ number: index + 1 }));
+    const { request } = await write("history.add", { shows: [{ ids: { trakt: 1388 }, seasons: [{ number: 1, episodes }] }] });
+    expect((request.body as { shows: [{ seasons: [{ episodes: unknown[] }] }] }).shows[0].seasons[0].episodes).toHaveLength(25);
+  });
+
+  it("refuses a bare show: one show ID must never mark a whole series watched", async () => {
+    const mock = mockContext();
+    expect(rejectsInput("history.add", { shows: [{ ids: { trakt: 1388 } }] })).toBe(true);
+    expect(rejectsInput("history.add", { shows: [{ ids: { trakt: 1388 }, watchedAt: "released" }] })).toBe(true);
+    const error = await runUndecoded("history.add", { shows: [{ ids: { trakt: 1388 } }] }, mock);
+    expect(error.message).toMatch(/A whole show is not accepted/);
+    expect(mock.requests).toHaveLength(0);
+  });
+
+  it("refuses a bare season, by number or by season ID", async () => {
+    const mock = mockContext();
+    expect(rejectsInput("history.add", { shows: [{ ids: { trakt: 1388 }, seasons: [{ number: 1 }] }] })).toBe(true);
+    const error = await runUndecoded("history.add", { shows: [{ ids: { trakt: 1388 }, seasons: [{ number: 1 }] }] }, mock);
+    expect(error.message).toMatch(/A whole season is not accepted/);
+    expect(inputProperties("history.add")).not.toContain("seasons");
+    expect((await runError("history.add", { seasons: [{ ids: { trakt: 3950 } }] }, mock)).message).toMatch(/at least one item/);
+    expect((await runUndecoded("history.add", { seasons: [{ ids: { trakt: 3950 } }] }, mock)).message).toMatch(/seasons are not accepted/);
+    expect(mock.requests).toHaveLength(0);
+  });
+
+  it("refuses empty nested seasons and episodes arrays", async () => {
+    const mock = mockContext();
+    for (const show of [
+      { ids: { trakt: 1388 }, seasons: [] },
+      { ids: { trakt: 1388 }, seasons: [{ number: 1, episodes: [] }] },
+    ]) {
+      expect(rejectsInput("history.add", { shows: [show] }), JSON.stringify(show)).toBe(true);
+      expect((await runUndecoded("history.add", { shows: [show] }, mock)).message).toMatch(/empty list is not accepted/);
+    }
     expect(mock.requests).toHaveLength(0);
   });
 });
+
+/** Top-level property names of a tool's published input schema. */
+function inputProperties(path: string): string[] {
+  return Object.keys((inputJsonSchema(path) as { properties: Record<string, unknown> }).properties);
+}
 
 describe("recommendations.hide and recommendations.unhide", () => {
   it("hide sends DELETE to the recommendation", async () => {
@@ -220,14 +272,59 @@ describe("lists.create and lists.addItems", () => {
     expect(mock.requests).toHaveLength(0);
   });
 
-  it("adds items, including people, to a list", async () => {
+  it("adds movies, shows, seasons and episodes to a list", async () => {
     const { request, target } = await write("lists.addItems", {
       list: "sci-fi-picks",
       movies: [{ ids: { trakt: 481 }, notes: "classic" }],
-      people: [{ ids: { slug: "keanu-reeves" } }],
+      seasons: [{ ids: { tvdb: 30272 } }],
     });
     expect(request.method).toBe("POST");
     expect(target).toBe("/users/me/lists/sci-fi-picks/items");
-    expect(request.body).toEqual({ movies: [{ ids: { trakt: 481 }, notes: "classic" }], people: [{ ids: { slug: "keanu-reeves" } }] });
+    expect(request.body).toEqual({ movies: [{ ids: { trakt: 481 }, notes: "classic" }], seasons: [{ ids: { tvdb: 30272 } }] });
+  });
+
+  it("does not offer people: Trakt's OpenAPI documents no people on list writes", async () => {
+    expect(inputProperties("lists.addItems")).not.toContain("people");
+    const mock = mockContext();
+    const error = await runUndecoded("lists.addItems", { list: "sci-fi-picks", people: [{ ids: { slug: "keanu-reeves" } }] }, mock);
+    expect(error.message).toMatch(/people are not accepted/);
+    expect(mock.requests).toHaveLength(0);
+  });
+});
+
+describe("media-specific IDs on writes", () => {
+  it("refuses ID systems a media type does not have, at the schema and in code", async () => {
+    const mock = mockContext();
+    const cases: Array<[string, Record<string, unknown>]> = [
+      ["watchlist.add", { movies: [{ ids: { tvdb: 1 } }] }],
+      ["watchlist.add", { episodes: [{ ids: { slug: "pilot" } }] }],
+      ["watchlist.add", { seasons: [{ ids: { slug: "season-1" } }] }],
+      ["watchlist.add", { seasons: [{ ids: { imdb: "tt0959621" } }] }],
+      ["ratings.add", { movies: [{ ids: { tvdb: 1 }, rating: 8 }] }],
+      ["history.add", { movies: [{ ids: { tvdb: 1 } }] }],
+      ["history.add", { episodes: [{ ids: { slug: "pilot" } }] }],
+      ["checkin.movie", { ids: { tvdb: 1 } }],
+      ["checkin.episode", { ids: { slug: "pilot" } }],
+      ["lists.addItems", { list: "picks", movies: [{ ids: { tvdb: 1 } }] }],
+    ];
+    for (const [path, input] of cases) {
+      expect(rejectsInput(path, input), `${path} ${JSON.stringify(input)}`).toBe(true);
+      expect((await runUndecoded(path, input, mock)).message, `${path} ${JSON.stringify(input)}`).toMatch(/is not an ID Trakt accepts for a/);
+    }
+    expect(mock.requests).toHaveLength(0);
+  });
+
+  it("refuses an IMDb person ID on a title", () => {
+    expect(rejectsInput("watchlist.add", { movies: [{ ids: { imdb: "nm0000206" } }] })).toBe(true);
+  });
+
+  it("accepts each media type's documented ID systems", async () => {
+    const { request } = await write("watchlist.add", {
+      movies: [{ ids: { trakt: 1, slug: "the-matrix-1999", imdb: "tt0133093", tmdb: 603 } }],
+      shows: [{ ids: { trakt: 1388, slug: "breaking-bad", imdb: "tt0903747", tmdb: 1396, tvdb: 81189 } }],
+      seasons: [{ ids: { trakt: 3950, tmdb: 3572, tvdb: 30272 } }],
+      episodes: [{ ids: { trakt: 73482, imdb: "tt0959621", tmdb: 62085, tvdb: 349232 } }],
+    });
+    expect(Object.keys(request.body as object).sort()).toEqual(["episodes", "movies", "seasons", "shows"]);
   });
 });

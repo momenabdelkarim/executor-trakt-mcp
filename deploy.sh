@@ -1,18 +1,54 @@
 #!/usr/bin/env bash
 # Build-check, stage and deploy this app to Executor Cloud.
 #
-#   ./deploy.sh                   first deploy: creates the app, then deploys it
-#   APP_ID=app_… ./deploy.sh      later deploys: updates the existing app
+#   EXECUTOR_ORG=<org> ./deploy.sh              first deploy: creates the app, then deploys it
+#   ./deploy.sh --org <org>                     same, with the organization as an argument
+#   EXECUTOR_ORG=<org> APP_ID=app_… ./deploy.sh later deploys: updates the existing app
 #
 # Sign in first with `executor apps login` and approve the organization. This script reads no
 # secrets and writes none. For unattended use, EXECUTOR_ACCESS_TOKEN may be set in your shell;
 # never put it in this repository.
 set -euo pipefail
 
+usage() {
+  cat >&2 <<'USAGE'
+Usage: EXECUTOR_ORG=<org-slug> ./deploy.sh [--app <app_id>]
+   or: ./deploy.sh --org <org-slug> [--app <app_id>]
+
+Environment:
+  EXECUTOR_ORG   Executor organization slug to deploy to (required, or pass --org)
+  APP_ID         Existing app id to update (omit on the first deploy; or pass --app)
+  EXECUTOR_HOST  Executor API host (default https://api.executor.sh)
+  APP_NAME       App name used on the first deploy (default Trakt)
+  SKIP_CHECKS=1  Skip 'npm run check' (not recommended)
+USAGE
+}
+
 EXECUTOR_HOST="${EXECUTOR_HOST:-https://api.executor.sh}"
-EXECUTOR_ORG="${EXECUTOR_ORG:-momen-abdelkarim}"
+EXECUTOR_ORG="${EXECUTOR_ORG:-}"
 APP_NAME="${APP_NAME:-Trakt}"
 APP_ID="${APP_ID:-}"
+
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    --org) [[ $# -ge 2 ]] || { usage; exit 2; }; EXECUTOR_ORG="$2"; shift 2 ;;
+    --org=*) EXECUTOR_ORG="${1#--org=}"; shift ;;
+    --app) [[ $# -ge 2 ]] || { usage; exit 2; }; APP_ID="$2"; shift 2 ;;
+    --app=*) APP_ID="${1#--app=}"; shift ;;
+    -h|--help) usage; exit 0 ;;
+    *) echo "Unknown argument: $1" >&2; usage; exit 2 ;;
+  esac
+done
+
+if [[ -z "$EXECUTOR_ORG" ]]; then
+  echo "No Executor organization given: set EXECUTOR_ORG or pass --org <org-slug>." >&2
+  usage
+  exit 2
+fi
+if [[ ! "$EXECUTOR_ORG" =~ ^[A-Za-z0-9][A-Za-z0-9_-]{0,99}$ ]]; then
+  echo "EXECUTOR_ORG must be an organization slug (letters, digits, '-' or '_')." >&2
+  exit 2
+fi
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 STAGE="$ROOT/.deploy"
@@ -20,6 +56,10 @@ cd "$ROOT"
 
 command -v executor >/dev/null 2>&1 || {
   echo "The Executor CLI is not installed. Install it with: npm i -g executor@beta" >&2
+  exit 1
+}
+command -v git >/dev/null 2>&1 && git -C "$ROOT" rev-parse --is-inside-work-tree >/dev/null 2>&1 || {
+  echo "deploy.sh stages only git-tracked files; run it from a git checkout of this repository." >&2
   exit 1
 }
 
@@ -41,22 +81,39 @@ if [[ "${SKIP_CHECKS:-0}" != "1" ]]; then
   npm run check
 fi
 
-# 3. Stage only what the host builds: index.ts, src/ and a minimal package.json.
-#    No tests, lockfile, node_modules or dotfiles are uploaded.
+# 3. Stage only an allowlist of git-tracked sources: index.ts, tracked src/**/*.ts and a
+#    generated minimal package.json. Untracked or ignored files under src/ are never uploaded,
+#    nor are tests, the lockfile, node_modules or dotfiles.
 rm -rf "$STAGE"
 mkdir -p "$STAGE"
-cp index.ts "$STAGE/"
-cp -R src "$STAGE/src"
+staged=0
+while IFS= read -r -d '' file; do
+  case "$file" in
+    index.ts|src/*.ts) ;;
+    *) continue ;;
+  esac
+  [[ -f "$file" && ! -L "$file" ]] || { echo "Refusing to stage $file: not a regular file." >&2; exit 1; }
+  mkdir -p "$STAGE/$(dirname "$file")"
+  cp "$file" "$STAGE/$file"
+  staged=$((staged + 1))
+done < <(git -C "$ROOT" ls-files -z -- index.ts 'src/*.ts')
+if [[ ! -f "$STAGE/index.ts" || "$staged" -lt 2 ]]; then
+  echo "Nothing to deploy: index.ts and src/*.ts must be tracked by git." >&2
+  exit 1
+fi
 node -e '
   const p = require("./package.json");
   const out = { name: p.name, version: p.version, private: true, type: "module", dependencies: { apps: p.dependencies.apps } };
   require("fs").writeFileSync(process.argv[1], JSON.stringify(out, null, 2) + "\n");
 ' "$STAGE/package.json"
+if [[ -n "$(git -C "$ROOT" status --porcelain -- index.ts src)" ]]; then
+  echo "Note: index.ts or src/ has uncommitted changes; the working-tree content of tracked files is deployed." >&2
+fi
 
 # 4. Create the app once, then deploy (build and activate) the staged source.
 if [[ -z "$APP_ID" ]]; then
   APP_ID="$(ex create --name "$APP_NAME" --files "$STAGE" | json_field id)"
-  echo "Created app $APP_ID. Reuse it next time: APP_ID=$APP_ID ./deploy.sh"
+  echo "Created app $APP_ID. Reuse it next time: APP_ID=$APP_ID ./deploy.sh --org $EXECUTOR_ORG"
 fi
 ex deploy --app "$APP_ID" --files "$STAGE" --message "Deploy executor-trakt-mcp $(node -p 'require("./package.json").version')"
 

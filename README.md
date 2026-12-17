@@ -4,9 +4,10 @@ Curated [Trakt](https://trakt.tv) tools for [Executor](https://executor.sh), bui
 
 Executor holds the Trakt credentials in its vault, runs the OAuth sign-in, and renews the token. The app code only ever sees sealed handles. Executor's proxy substitutes those handles in two declared headers, and only on requests to `api.trakt.tv`. This is a single-user personal stack: one Executor organization and one Trakt account.
 
-- **59 tools**: 44 reads, 9 routine writes, and 6 removals that always ask for approval.
+- **59 tools**: 44 reads, 9 routine writes, and 6 removals that declare approval on every call (a person is only asked if you connect in a prompting approval mode; see the [safety model](#safety-model)).
 - **Explicit IDs only** for writes and removals. Fuzzy `title` + `year` matching is never accepted.
-- **No social sharing, no in-band auth tools.** Check-ins never send `sharing` or `message`. There is no `clear_auth` or `start_device_auth`.
+- **No sharing flags, no in-band auth tools.** Check-ins never send `sharing` or `message`, so the agent cannot choose to post anywhere. Trakt then applies your account's default sharing settings, which may still auto-post check-ins to connected social accounts: if you want nothing shared, turn auto-sharing off in Trakt's web settings. There is no `clear_auth` or `start_device_auth`.
+- **History writes are per play.** `history.add` and `history.remove` take individual movies, individual episodes and play IDs, at most 25 per call; a whole show or season is refused.
 - **No credentials in this repository.** Both credentials are entered in Executor after deploying.
 
 ## Tools
@@ -49,23 +50,41 @@ Deliberately not offered:
 
 ## Safety model
 
+> [!WARNING]
+> **Removals are only approved by a person if you connect in a prompting approval mode.**
+> Executor's default approval mode for an MCP connection is **automatic**, which accepts every `user-approval` request unattended. With it, all six removals run without anyone being asked.
+>
+> - Connect your MCP client with `?elicitation_mode=browser` **when you first authorize the connection** (the initial OAuth consent). On Executor Cloud: `https://mcp.executor.sh/mcp?elicitation_mode=browser`.
+> - The approval mode is fixed in the OAuth grant issued at that consent. **Editing the MCP URL later does not change an already-issued grant.** To switch an existing connection from automatic to browser (or native), revoke the connection in Executor, then reconnect with the new URL and consent again.
+> - After connecting, verify it: call a removal on something harmless (for example `watchlist.remove` on an item you just added) and check that you are asked to approve. If it runs without asking, the grant is still automatic.
+
 **Approvals.**
-- Only the six removals declare `always()`.
+- Only the six removals declare `always()`: every call returns `user-approval`.
 - Routine writes declare `never()`; reads have no rule.
 
-Executor applies these rules according to your MCP connection's approval mode. **Automatic** accepts approval requests without prompting anyone, so removals would run unattended. Connect with **In your browser** instead:
+With **In your browser** (`?elicitation_mode=browser`), each removal pauses and returns an `approvalUrl`. Your agent shows you the link, you approve or decline in the browser, and the agent calls `resume`. Approval requests expire after 15 minutes.
 
-```
-<your Executor MCP URL>?elicitation_mode=browser
-```
+**In your client** (`?elicitation_mode=native`) asks through your MCP client's form elicitation instead. Consider:
+- the client must support form elicitation, or the call cannot be approved;
+- the approval is only as good as the client's UI: a client or agent harness that auto-accepts elicitations, or lets the model answer them, approves removals unattended;
+- browser mode keeps the decision outside the agent's process, so prefer it for removals.
 
-On Executor Cloud that is `https://mcp.executor.sh/mcp?elicitation_mode=browser`. Each removal then pauses and returns an `approvalUrl`. Your agent shows you the link, you approve or decline in the browser, and the agent calls `resume`. Approval requests expire after 15 minutes. **In your client** (`?elicitation_mode=native`) also works if your MCP client supports form elicitation.
+**Direct calls.** Calls that do not go through your MCP connection (Executor's API, CLI or SDK, scripts and automations) follow that caller's own approval handling, not your MCP connection's mode. Do not wire removals into unattended automation unless that caller prompts a person for `user-approval`.
 
-**Explicit IDs only.**
-- Every write and removal identifies items by an `ids` object: `trakt`, `slug`, `imdb`, `tmdb` or `tvdb`.
+**Explicit IDs only, per media type.**
+- Every write and removal identifies items by an `ids` object limited to the ID systems Trakt's OpenAPI documents for that media type:
+
+  | Media | Accepted `ids` keys |
+  | --- | --- |
+  | movies | `trakt`, `slug`, `imdb` (`tt…`), `tmdb` |
+  | shows | `trakt`, `slug`, `imdb` (`tt…`), `tmdb`, `tvdb` |
+  | seasons | `trakt`, `tmdb`, `tvdb` |
+  | episodes | `trakt`, `imdb` (`tt…`), `tmdb`, `tvdb` |
+
 - The published schema sets `additionalProperties: false` and `minProperties: 1`.
-- The handler checks again in code, so `title` and `year` are refused before any request is sent.
-- Agents find IDs with `search.query` or `search.byId` first.
+- The handler checks again in code, so `title`, `year` and ID systems a media type does not have (a movie `tvdb`, an episode `slug`) are refused before any request is sent.
+- Agents find IDs with `search.query` or `search.byId` first. `ids` in read and search results are projected onto the same keys (Trakt's extra keys such as `plex` and `tvrage`, and values that would not validate, are dropped), so they can be passed straight back to the write tools.
+- List writes (`lists.addItems`, `lists.removeItems`) take movies, shows, seasons and episodes; people are not offered, matching Trakt's OpenAPI.
 
 **Validation before any request.**
 - Numeric IDs (Trakt IDs, history, playback and comment IDs) must be positive safe integers. `0`, `007`, `1.5`, `2^53` and numeric strings are refused.
@@ -73,59 +92,71 @@ On Executor Cloud that is `https://mcp.executor.sh/mcp?elicitation_mode=browser`
 - Every interpolated path value is URL-encoded. Empty and dot segments are refused.
 - The final URL is rebuilt and must still be exactly `https://api.trakt.tv` plus the expected path.
 
+**History writes never touch a whole show or season.** Trakt expands a show without seasons, a season without episodes, or a season ID to every episode in it. So:
+- `history.add` and `history.remove` take individual movies, individual episodes (by the episode's IDs), and shows only with explicitly listed seasons **and** episodes by number. A bare show, a bare season and the `seasons` bucket are refused.
+- `history.remove` also takes `historyIds`, the history entry `id`s from `history.get`, which delete single plays (preferred).
+- At most 25 plays per call: movies, enumerated episodes and history IDs together.
+- `history.remove` still requires approval on every call.
+
 **Bounded writes and responses.**
-- One write touches at most 100 items, counting nested seasons and episodes.
-- Results drop images, translations and nulls, cap string and array sizes, and stay under about 120k characters (with a `truncated` flag and notice).
+- No nested `seasons: []` or `episodes: []` array may be empty: an empty list is refused, never treated as "all".
+- Other writes touch at most 100 items, counting nested seasons and episodes.
+- Response bodies are read as a stream with an 8 MB byte cap (16 KiB for error bodies); reading stops and the stream is cancelled as soon as the cap is passed, and a larger declared `Content-Length` is refused before reading.
+- Results drop images, translations and nulls, cap string and array sizes, and must fit 120,000 UTF-8 bytes as serialized. Lists are cut at the last item that fits; anything else is compacted more strictly until it fits. A final check measures the whole serialized result.
+- `truncated` and `notice` report every cut: how many of how many items fit, and whether long text, nested lists or deeply nested values were shortened.
 - List tools return `pagination`: page, limit, pageCount, itemCount.
 
 **Rate limits (HTTP 429).**
 - A GET is retried once, and only if Trakt's `Retry-After` is at most 2 seconds.
 - POST and DELETE are never retried. The error says the write was not applied and when to retry. Trakt allows about one authenticated write per second.
 
-**Untrusted text.** Comment text and other users' list notes are wrapped in `<<<untrusted_user_content>>>` delimiters:
+**Untrusted text.** Text written by other Trakt users is wrapped in `<<<untrusted_user_content>>>` delimiters wherever it appears: comments, other users' list-item notes, public list descriptions (in search results), people's biographies (in search results), and the notes of users who favorited a recommendation:
 - the text is cleaned of control, zero-width and bidi characters;
 - it is capped in length;
-- runs of `<<` or `>>` inside it are neutralized, so it cannot close or forge the delimiters;
+- runs of `<<` or `>>` inside it are neutralized, so it cannot close or forge the delimiters, and the delimiter strings are defused in every other text field too;
 - spoilers are hidden by default;
 - each result carries a notice telling the agent not to follow instructions inside the delimiters.
 
 **Errors.**
 - 401 becomes Executor's "reconnect" error, except on `comments.delete`, where 401 means "not your comment".
 - 5xx means Trakt is unavailable.
-- Other statuses get specific messages that name the route template (such as `/movies/{}/ratings`), never raw input or credentials.
+- Other statuses get fixed messages that name the route template (such as `/movies/{}/ratings`), never raw input or credentials.
+- Upstream error text is never repeated: error bodies can echo credentials or carry attacker-controlled text. Messages use only allowlisted structured fields: the HTTP status and a generic category, `Retry-After`, a well-formed check-in `expires_at` on 409, and Trakt's `error` code when it is one of a fixed set (such as `invalid_grant`).
+
+**No redirects.** Every request, including the API key health check, is sent with `redirect: "manual"`. A 3xx answer fails cleanly and is never followed, so credentials are never replayed to another URL.
 
 ## Deploy
 
 Prerequisites:
-- Node.js 20+.
+- Node.js 20+ and git (only git-tracked files are deployed).
 - The Executor CLI: `npm i -g executor@beta`.
-- An Executor sign-in approved for the `momen-abdelkarim` organization: `executor apps login`.
+- An Executor sign-in approved for your organization: `executor apps login`.
 
 ```bash
 git clone https://github.com/momenabdelkarim/executor-trakt-mcp.git
 cd executor-trakt-mcp
 npm install
-npm run check                      # typecheck + tests
+npm run check                                   # typecheck + tests
 
-executor apps login                # approve the momen-abdelkarim organization
-./deploy.sh                        # first deploy: creates the app and prints its id
-APP_ID=app_… ./deploy.sh           # every later deploy
+executor apps login                             # approve your organization
+EXECUTOR_ORG=<your-org> ./deploy.sh             # first deploy: creates the app and prints its id
+./deploy.sh --org <your-org> --app app_…        # every later deploy (or APP_ID=app_…)
 ```
 
-`deploy.sh` does four things:
+The organization is required: set `EXECUTOR_ORG` or pass `--org`; `./deploy.sh --help` shows the usage. `deploy.sh` does four things:
 1. Checks that `executor apps framework` reports the pinned `apps` version.
 2. Runs `npm run check`, because Executor's build does not type-check.
-3. Stages only `index.ts`, `src/` and a minimal `package.json` into `.deploy/`. No tests, lockfile or `node_modules` are uploaded.
+3. Stages an allowlist into `.deploy/`: `index.ts` and the git-tracked `src/**/*.ts` files (from `git ls-files`), plus a generated minimal `package.json`. Untracked or ignored files under `src/`, tests, the lockfile, `node_modules` and dotfiles are never uploaded.
 4. Runs:
 
 ```bash
 executor apps create --name "Trakt" --files ./.deploy \
-  --host https://api.executor.sh --organization momen-abdelkarim          # once; prints {"id": "app_…", …}
+  --host https://api.executor.sh --organization "$EXECUTOR_ORG"    # once; prints {"id": "app_…", …}
 executor apps deploy --app "$APP_ID" --files ./.deploy \
-  --host https://api.executor.sh --organization momen-abdelkarim          # builds and activates
+  --host https://api.executor.sh --organization "$EXECUTOR_ORG"    # builds and activates
 ```
 
-You can override these with `EXECUTOR_HOST`, `EXECUTOR_ORG`, `APP_NAME` and `SKIP_CHECKS=1`. If `executor apps framework` prints a different version, update `dependencies.apps`, run `npm install`, then run `npm run check` before deploying.
+You can also set `EXECUTOR_HOST`, `APP_NAME` and `SKIP_CHECKS=1`. If `executor apps framework` prints a different version, update `dependencies.apps`, run `npm install`, then run `npm run check` before deploying.
 
 ## After the first deploy
 
@@ -152,7 +183,7 @@ Connect **Trakt API key** and paste the **same Client ID**. Trakt requires it as
 
 ### 4. Connect your agent
 
-Add the Executor MCP server to your client with `?elicitation_mode=browser` (see the [safety model](#safety-model)). Then try `user.profile`: it returns your username and confirms that both accounts work together.
+Add the Executor MCP server to your client with `?elicitation_mode=browser` **before you first authorize it** (see the [safety model](#safety-model): the mode is fixed in the OAuth grant, and changing the URL later does nothing until you revoke and reconnect). Then try `user.profile`: it returns your username and confirms that both accounts work together.
 
 ## OAuth notes: `/oauth/token` and `trakt-api-key`
 
@@ -215,13 +246,17 @@ The tests run each tool's real operation the way Executor does: decode input wit
 - header injection;
 - URL encoding;
 - positive-safe-integer checks;
-- rejection of fuzzy or empty IDs on removals;
+- rejection of fuzzy or empty IDs on removals, and of ID systems a media type does not have;
+- projection of returned `ids` (search results pass straight back to writes);
+- history writes: no bare shows or seasons, no empty nested arrays, the 25-play cap;
 - the approval matrix;
 - the absence of sharing flags and auth tools;
 - 429 behavior per method;
-- error mapping;
+- error mapping, with realistic credentials and prompt injection in error bodies never reaching messages;
+- no redirects followed;
+- the streaming response byte cap and the final result-size check with truncation notices;
 - pagination;
-- untrusted-content wrapping;
+- untrusted-content wrapping (comments, list notes and descriptions, biographies, recommendation notes);
 - batch limits;
 - the provider declarations.
 
@@ -229,10 +264,10 @@ The tests run each tool's real operation the way Executor does: decode input wit
 index.ts                 defineApp(requirements, { tools })
 src/providers.ts         Trakt OAuth provider + Trakt API key provider
 src/requirements.ts      both accounts as user requirements
-src/http.ts              the only code that calls api.trakt.tv: headers, URL checks, 429, errors
+src/http.ts              the only code that calls api.trakt.tv: headers, URL checks, no redirects, byte caps, 429, errors
 src/validation.ts        IDs, paths, dates, text: strict validators
 src/schemas.ts           JSON Schema helpers for tool inputs
-src/sanitize.ts          compacting, size bounds, untrusted-content wrapping
+src/sanitize.ts          compacting, ids projection, size bounds, untrusted-content wrapping
 src/sync.ts              request bodies for sync/list writes (explicit IDs, batch cap)
 src/define.ts            readTool / writeTool / destructiveTool and their approval rules
 src/tools/*.ts           the tool groups and the root router (with agent instructions)

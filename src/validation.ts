@@ -31,6 +31,8 @@ export const PATTERNS = {
   slug: "^[a-z0-9]+(?:-[a-z0-9]+)*$",
   userSlug: "^(?:me|[a-z0-9]+(?:[-_][a-z0-9]+)*)$",
   imdb: "^(?:tt|nm)[0-9]{5,12}$",
+  imdbTitle: "^tt[0-9]{5,12}$",
+  imdbPerson: "^nm[0-9]{5,12}$",
   date: "^[0-9]{4}-[0-9]{2}-[0-9]{2}$",
   dateTime:
     "^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}(?::[0-9]{2}(?:\\.[0-9]{1,6})?)?(?:Z|[+-][0-9]{2}:[0-9]{2})$",
@@ -154,25 +156,56 @@ export interface TraktIds {
   readonly tvdb?: number;
 }
 
-const ID_KEYS = new Set(["trakt", "slug", "imdb", "tmdb", "tvdb"]);
+export type IdKey = keyof TraktIds;
+
+/** What an `ids` object identifies. `any` accepts the union, for callers that cannot know. */
+export type IdKind = "movie" | "show" | "season" | "episode" | "person" | "any";
+
+/**
+ * The ID keys Trakt's API accepts for each media type (Trakt OpenAPI `ids` objects): movies have
+ * no TVDB ID, seasons and episodes have no slug, seasons have no IMDb ID, people have no TVDB ID.
+ */
+export const ID_KEYS_BY_KIND: Readonly<Record<IdKind, readonly IdKey[]>> = {
+  movie: ["trakt", "slug", "imdb", "tmdb"],
+  show: ["trakt", "slug", "imdb", "tmdb", "tvdb"],
+  season: ["trakt", "tmdb", "tvdb"],
+  episode: ["trakt", "imdb", "tmdb", "tvdb"],
+  person: ["trakt", "slug", "imdb", "tmdb"],
+  any: ["trakt", "slug", "imdb", "tmdb", "tvdb"],
+};
+
+/** Which IMDb prefix an item of this kind may carry: titles are `tt…`, people `nm…`. */
+const IMDB_BY_KIND: Readonly<Record<IdKind, RegExp>> = {
+  movie: IMDB_TITLE,
+  show: IMDB_TITLE,
+  season: IMDB_TITLE,
+  episode: IMDB_TITLE,
+  person: /^nm[0-9]{5,12}$/,
+  any: IMDB_ANY,
+};
 
 const isPlainObject = (value: unknown): value is Record<string, unknown> =>
   typeof value === "object" && value !== null && !Array.isArray(value);
 
 /**
  * Validate an `ids` object. At least one explicit ID is required and any other key, such as
- * `title` or `year`, is refused, so writes and removals never rely on Trakt's fuzzy matching.
+ * `title`, `year` or an ID system this media type does not have, is refused, so writes and
+ * removals never rely on Trakt's fuzzy matching.
  */
-export function traktIds(value: unknown, label: string): TraktIds {
+export function traktIds(value: unknown, label: string, kind: IdKind = "any"): TraktIds {
+  const allowed = ID_KEYS_BY_KIND[kind];
+  const names = allowed.join(", ");
   if (!isPlainObject(value)) {
-    throw new TraktInputError(`${label} must be an object of explicit IDs (trakt, slug, imdb, tmdb or tvdb).`);
+    throw new TraktInputError(`${label} must be an object of explicit IDs (${names}).`);
   }
   for (const key of Object.keys(value)) {
-    if (!ID_KEYS.has(key)) {
-      throw new TraktInputError(
-        `${label} accepts only explicit IDs (trakt, slug, imdb, tmdb, tvdb). Titles and years are not accepted; look the item up with search first.`,
-      );
+    if ((allowed as readonly string[]).includes(key)) continue;
+    if ((ID_KEYS_BY_KIND.any as readonly string[]).includes(key)) {
+      throw new TraktInputError(`${label}.${key} is not an ID Trakt accepts for a ${kind}; use one of: ${names}.`);
     }
+    throw new TraktInputError(
+      `${label} accepts only explicit IDs (${names}). Titles and years are not accepted; look the item up with search first.`,
+    );
   }
   const ids: { trakt?: number; slug?: string; imdb?: string; tmdb?: number; tvdb?: number } = {};
   if (value.trakt !== undefined) ids.trakt = positiveSafeInteger(value.trakt, `${label}.trakt`);
@@ -183,17 +216,41 @@ export function traktIds(value: unknown, label: string): TraktIds {
     ids.slug = value.slug;
   }
   if (value.imdb !== undefined) {
-    if (typeof value.imdb !== "string" || !IMDB_ANY.test(value.imdb)) {
-      throw new TraktInputError(`${label}.imdb must be an IMDb ID such as tt0133093.`);
+    if (typeof value.imdb !== "string" || !IMDB_BY_KIND[kind].test(value.imdb)) {
+      throw new TraktInputError(
+        kind === "person" ? `${label}.imdb must be an IMDb person ID such as nm0000206.` : `${label}.imdb must be an IMDb ID such as tt0133093.`,
+      );
     }
     ids.imdb = value.imdb;
   }
   if (value.tmdb !== undefined) ids.tmdb = positiveSafeInteger(value.tmdb, `${label}.tmdb`);
   if (value.tvdb !== undefined) ids.tvdb = positiveSafeInteger(value.tvdb, `${label}.tvdb`);
   if (Object.keys(ids).length === 0) {
-    throw new TraktInputError(`${label} needs at least one explicit ID (trakt, slug, imdb, tmdb or tvdb).`);
+    throw new TraktInputError(`${label} needs at least one explicit ID (${names}).`);
   }
   return ids;
+}
+
+/**
+ * Project an `ids` object from a Trakt response onto the keys a write of that kind accepts, keeping
+ * only values that pass `traktIds`. Trakt also returns keys such as `plex` or `tvrage`, which the
+ * write tools refuse; dropping them lets IDs from search and read results be passed straight back.
+ */
+export function projectIds(value: unknown, kind: IdKind): Record<string, string | number> | undefined {
+  if (!isPlainObject(value)) return undefined;
+  const out: Record<string, string | number> = {};
+  for (const key of ID_KEYS_BY_KIND[kind]) {
+    const element = value[key];
+    if (element === undefined || element === null) continue;
+    try {
+      const checked = traktIds({ [key]: element }, "ids", kind);
+      const kept = checked[key];
+      if (kept !== undefined) out[key] = kept;
+    } catch {
+      // Not a value a write would accept: leave it out.
+    }
+  }
+  return Object.keys(out).length === 0 ? undefined : out;
 }
 
 /** A path segment value that was checked against a fixed set and may contain commas. */

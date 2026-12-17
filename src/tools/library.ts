@@ -1,17 +1,20 @@
 /**
  * The user's library: watchlist, ratings and watch history. Additions run without approval;
- * every removal requires a person's approval and explicit IDs.
+ * every removal requires a person's approval and explicit IDs. History writes take only
+ * individual movies, individual episodes and play IDs, at most 25 per call: never a whole show
+ * or season.
  */
 import { array, object } from "apps";
 import { destructiveTool, readTool, writeTool } from "../define.js";
 import { TraktInputError } from "../errors.js";
 import { traktRequest } from "../http.js";
 import { finish } from "../sanitize.js";
-import { dateTimeSchema, enumOf, integer, limitSchema, pageSchema, positiveId } from "../schemas.js";
+import { boundedArray, dateTimeSchema, enumOf, integer, limitSchema, pageSchema, positiveId } from "../schemas.js";
 import { buildSyncBody } from "../sync.js";
 import { integerInRange, isoDateTime, joinPath, oneOf, positiveSafeInteger, traktPath } from "../validation.js";
 import { extendedFull, fixedPath, fullSchema, getResult, paging, slicePage } from "./common.js";
-import { MEDIA_BUCKETS, idItem, notedItem, ratedItem, removeShowItem, watchedItem, watchedShowItem } from "./items.js";
+import { MAX_HISTORY_ITEMS } from "../constants.js";
+import { HISTORY_BUCKETS, MEDIA_BUCKETS, historyInput, idItem, notedItem, ratedItem } from "./items.js";
 
 const MEDIA_TYPES = ["movies", "shows", "seasons", "episodes"] as const;
 const WATCHLIST_SORT = ["rank", "added", "released", "title"] as const;
@@ -62,10 +65,10 @@ export const watchlistAdd = writeTool(
     description:
       "Add movies, shows, seasons or episodes to your watchlist by explicit IDs. Optional per-item notes need Trakt VIP.",
     input: object({
-      movies: array(notedItem).optional(),
-      shows: array(notedItem).optional(),
-      seasons: array(notedItem).optional(),
-      episodes: array(notedItem).optional(),
+      movies: array(notedItem("movie")).optional(),
+      shows: array(notedItem("show")).optional(),
+      seasons: array(notedItem("season")).optional(),
+      episodes: array(notedItem("episode")).optional(),
     }),
     idempotent: true,
   },
@@ -77,10 +80,10 @@ export const watchlistRemove = destructiveTool(
     title: "Remove from watchlist",
     description: "Remove movies, shows, seasons or episodes from your watchlist. Explicit IDs only.",
     input: object({
-      movies: array(idItem).optional(),
-      shows: array(idItem).optional(),
-      seasons: array(idItem).optional(),
-      episodes: array(idItem).optional(),
+      movies: array(idItem("movie")).optional(),
+      shows: array(idItem("show")).optional(),
+      seasons: array(idItem("season")).optional(),
+      episodes: array(idItem("episode")).optional(),
     }),
   },
   async (context, input) => postSync(context, "/sync/watchlist/remove", buildSyncBody(input, MEDIA_BUCKETS, {})),
@@ -114,10 +117,10 @@ export const ratingsAdd = writeTool(
     title: "Rate items",
     description: "Rate movies, shows, seasons or episodes from 1 to 10 by explicit IDs. Re-rating replaces the old rating.",
     input: object({
-      movies: array(ratedItem).optional(),
-      shows: array(ratedItem).optional(),
-      seasons: array(ratedItem).optional(),
-      episodes: array(ratedItem).optional(),
+      movies: array(ratedItem("movie")).optional(),
+      shows: array(ratedItem("show")).optional(),
+      seasons: array(ratedItem("season")).optional(),
+      episodes: array(ratedItem("episode")).optional(),
     }),
     idempotent: true,
   },
@@ -130,10 +133,10 @@ export const ratingsRemove = destructiveTool(
     title: "Remove ratings",
     description: "Remove your ratings from movies, shows, seasons or episodes. Explicit IDs only.",
     input: object({
-      movies: array(idItem).optional(),
-      shows: array(idItem).optional(),
-      seasons: array(idItem).optional(),
-      episodes: array(idItem).optional(),
+      movies: array(idItem("movie")).optional(),
+      shows: array(idItem("show")).optional(),
+      seasons: array(idItem("season")).optional(),
+      episodes: array(idItem("episode")).optional(),
     }),
   },
   async (context, input) => postSync(context, "/sync/ratings/remove", buildSyncBody(input, MEDIA_BUCKETS, {})),
@@ -216,36 +219,41 @@ export const historyAdd = writeTool(
   {
     title: "Add to watch history",
     description:
-      "Record plays of movies, shows, seasons or episodes by explicit IDs. A show with no seasons marks every episode watched; give seasons/episodes by number to narrow it. Trakt does not de-duplicate: adding the same play twice records two plays, so check history.get first when unsure.",
-    input: object({
-      movies: array(watchedItem).optional(),
-      shows: array(watchedShowItem).optional(),
-      seasons: array(watchedItem).optional(),
-      episodes: array(watchedItem).optional(),
-    }),
+      `Record plays of individual movies and individual episodes by explicit IDs, at most ${MAX_HISTORY_ITEMS} per call. Address an episode by its own IDs, or by show IDs plus season and episode numbers; every show must list its seasons and every season its episodes. A whole show or season is never accepted. Trakt does not de-duplicate: adding the same play twice records two plays, so check history.get first when unsure.`,
+    input: object(historyInput(true)),
   },
   async (context, input) =>
-    postSync(context, "/sync/history", buildSyncBody(input, MEDIA_BUCKETS, { watchedAt: true, showSeasons: true })),
+    postSync(
+      context,
+      "/sync/history",
+      buildSyncBody(input, HISTORY_BUCKETS, { watchedAt: true, showSeasons: true, explicitEpisodes: true, maxItems: MAX_HISTORY_ITEMS }),
+    ),
 );
 
 export const historyRemove = destructiveTool(
   {
     title: "Remove from watch history",
     description:
-      "Remove plays from your history. Removing a movie or episode removes all its plays; a show with no seasons removes every play of every episode. To delete single plays, pass historyIds from history.get. Explicit IDs only.",
+      `Remove plays from your history, at most ${MAX_HISTORY_ITEMS} per call. Prefer historyIds (each history entry's \`id\` from history.get), which delete single plays. Removing a movie or an individual episode removes all of its plays. Episodes may be addressed by show IDs plus season and episode numbers, but every show must list its seasons and every season its episodes: a whole show or season is never accepted. Explicit IDs only.`,
     input: object({
-      movies: array(idItem).optional(),
-      shows: array(removeShowItem).optional(),
-      seasons: array(idItem).optional(),
-      episodes: array(idItem).optional(),
-      historyIds: array(positiveId("A history entry `id` from history.get.")).optional(),
+      ...historyInput(false),
+      historyIds: boundedArray<number>(
+        { type: "integer", minimum: 1, maximum: Number.MAX_SAFE_INTEGER, description: "A history entry `id` from history.get." },
+        MAX_HISTORY_ITEMS,
+        `History play IDs from history.get (at most ${MAX_HISTORY_ITEMS}).`,
+      ).optional(),
     }),
   },
   async (context, input) =>
     postSync(
       context,
       "/sync/history/remove",
-      buildSyncBody(input, MEDIA_BUCKETS, { showSeasons: true }, { historyIds: input.historyIds ?? [] }),
+      buildSyncBody(
+        input,
+        HISTORY_BUCKETS,
+        { showSeasons: true, explicitEpisodes: true, maxItems: MAX_HISTORY_ITEMS },
+        { historyIds: input.historyIds ?? [] },
+      ),
     ),
 );
 

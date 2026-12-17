@@ -79,9 +79,9 @@ describe("Trakt API key account", () => {
   };
 
   const check = async (response: Response) => {
-    const seen: Array<{ url: string; headers: Headers }> = [];
+    const seen: Array<{ url: string; headers: Headers; redirect: RequestRedirect | undefined }> = [];
     const fetchMock = (async (input: string | URL | Request, init?: RequestInit) => {
-      seen.push({ url: String(input), headers: new Headers(init?.headers) });
+      seen.push({ url: String(input), headers: new Headers(init?.headers), redirect: init?.redirect });
       return response;
     }) as typeof fetch;
     const outcome = health({
@@ -107,6 +107,12 @@ describe("Trakt API key account", () => {
     const error = await outcome.catch((reason: unknown) => reason);
     expect(error).toBeInstanceOf(ProviderError);
     expect(error).toMatchObject({ reason: "unauthorized", status });
+  });
+
+  it("never follows a redirect while checking the client ID", async () => {
+    const { outcome, seen } = await check(new Response(null, { status: 302, headers: { location: "https://evil.example/" } }));
+    await expect(outcome).rejects.toThrow(/unexpected redirect \(HTTP 302\)/);
+    expect(seen[0]!.redirect).toBe("manual");
   });
 
   it("reports rate limits and outages distinctly", async () => {

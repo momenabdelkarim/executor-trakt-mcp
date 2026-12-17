@@ -1,6 +1,6 @@
 /** Input validation, path encoding and output sanitizing. */
 import { describe, expect, it } from "vitest";
-import { MAX_RESULT_CHARS } from "../src/constants.js";
+import { MAX_RESULT_BYTES } from "../src/constants.js";
 import { TraktInputError } from "../src/errors.js";
 import {
   UNTRUSTED_CLOSE,
@@ -18,6 +18,7 @@ import {
   enumSegment,
   isoDateTime,
   listId,
+  projectIds,
   mediaId,
   numericIdString,
   positiveSafeInteger,
@@ -227,7 +228,7 @@ describe("output sanitizing", () => {
     const big = Array.from({ length: 1_000 }, (_, index) => ({ id: index, overview: "x".repeat(500) }));
     const result = finish(big);
     expect(result.truncated).toBe(true);
-    expect(JSON.stringify(result.data).length).toBeLessThanOrEqual(MAX_RESULT_CHARS);
+    expect(new TextEncoder().encode(JSON.stringify(result)).length).toBeLessThanOrEqual(MAX_RESULT_BYTES);
     expect(result.notice).toMatch(/smaller page/);
     expect(finish([1, 2, 3])).toEqual({ data: [1, 2, 3] });
   });
@@ -244,5 +245,115 @@ describe("output sanitizing", () => {
 
   it("hides inline spoilers", () => {
     expect(hideInlineSpoilers("Ok [spoiler]he dies[/spoiler] fine [SPOILER]unclosed")).toBe("Ok [spoiler hidden] fine [spoiler hidden]");
+  });
+});
+
+describe("media-specific IDs", () => {
+  it("accepts only each media type's ID systems", () => {
+    expect(traktIds({ trakt: 1, slug: "the-matrix-1999", imdb: "tt0133093", tmdb: 603 }, "ids", "movie")).toEqual({
+      trakt: 1,
+      slug: "the-matrix-1999",
+      imdb: "tt0133093",
+      tmdb: 603,
+    });
+    expect(() => traktIds({ tvdb: 1 }, "ids", "movie")).toThrow(/ids.tvdb is not an ID Trakt accepts for a movie/);
+    expect(() => traktIds({ slug: "pilot" }, "ids", "episode")).toThrow(/not an ID Trakt accepts for a episode/);
+    expect(() => traktIds({ slug: "s1" }, "ids", "season")).toThrow(/not an ID Trakt accepts for a season/);
+    expect(() => traktIds({ imdb: "tt0959621" }, "ids", "season")).toThrow(/not an ID Trakt accepts for a season/);
+    expect(traktIds({ tvdb: 81189 }, "ids", "show")).toEqual({ tvdb: 81189 });
+    expect(() => traktIds({ imdb: "nm0000206" }, "ids", "movie")).toThrow(/IMDb ID/);
+    expect(traktIds({ imdb: "nm0000206" }, "ids", "person")).toEqual({ imdb: "nm0000206" });
+    expect(() => traktIds({ imdb: "tt0133093" }, "ids", "person")).toThrow(/IMDb person ID/);
+  });
+
+  it("ignores inherited property names when choosing an ids kind", () => {
+    expect(compact({ constructor: { ids: { trakt: 1, plex: "x" } }, toString: { ids: { slug: "a" } } })).toEqual({
+      constructor: { ids: { trakt: 1, plex: "x" } },
+      toString: { ids: { slug: "a" } },
+    });
+  });
+
+  it("projects response ids onto accepted keys and drops invalid values", () => {
+    expect(projectIds({ trakt: 1, slug: "x", tvdb: 2, plex: { guid: "g" }, tvrage: null }, "movie")).toEqual({ trakt: 1, slug: "x" });
+    expect(projectIds({ trakt: 0, slug: "Bad Slug", imdb: "nm1234567", tvdb: 3 }, "episode")).toEqual({ tvdb: 3 });
+    expect(projectIds({ plex: "only" }, "show")).toBeUndefined();
+    expect(projectIds("tt0133093", "movie")).toBeUndefined();
+  });
+});
+
+describe("empty nested arrays", () => {
+  it("refuses seasons: [] and episodes: [] wherever shows may name seasons", () => {
+    expect(() => buildSyncBody({ shows: [{ ids: { trakt: 1 }, seasons: [] }] }, ["shows"], { showSeasons: true })).toThrow(
+      /shows\[0\]\.seasons must list at least one item/,
+    );
+    expect(() =>
+      buildSyncBody({ shows: [{ ids: { trakt: 1 }, seasons: [{ number: 1, episodes: [] }] }] }, ["shows"], { showSeasons: true }),
+    ).toThrow(/seasons\[0\]\.episodes must list at least one item/);
+  });
+
+  it("requires enumerated episodes when explicitEpisodes is set", () => {
+    const rules = { showSeasons: true, explicitEpisodes: true, maxItems: 25 } as const;
+    expect(() => buildSyncBody({ shows: [{ ids: { trakt: 1 } }] }, ["shows"], rules)).toThrow(/A whole show is not accepted/);
+    expect(() => buildSyncBody({ shows: [{ ids: { trakt: 1 }, seasons: [{ number: 1 }] }] }, ["shows"], rules)).toThrow(
+      /A whole season is not accepted/,
+    );
+    expect(buildSyncBody({ shows: [{ ids: { trakt: 1 }, seasons: [{ number: 1, episodes: [{ number: 2 }] }] }] }, ["shows"], rules)).toEqual({
+      shows: [{ ids: { trakt: 1 }, seasons: [{ number: 1, episodes: [{ number: 2 }] }] }],
+    });
+  });
+
+  it("refuses a bucket the operation does not take instead of ignoring it", () => {
+    expect(() => buildSyncBody({ seasons: [{ ids: { trakt: 1 } }] }, ["movies", "shows", "episodes"], {})).toThrow(/seasons are not accepted/);
+  });
+});
+
+describe("result size and truncation reporting", () => {
+  const bytes = (value: unknown) => new TextEncoder().encode(JSON.stringify(value)).length;
+
+  it("reports nested list and long-text truncation, not just top-level cuts", () => {
+    const nested = finish({ cast: Array.from({ length: 300 }, (_, index) => ({ name: `p${index}` })) });
+    expect(nested.truncated).toBe(true);
+    expect(nested.notice).toMatch(/nested lists were cut short/);
+    const long = finish({ overview: "x".repeat(700) });
+    expect(long.truncated).toBe(true);
+    expect(long.notice).toMatch(/long text fields were shortened/);
+    expect(finish({ overview: "x".repeat(600) })).toEqual({ data: { overview: "x".repeat(600) } });
+  });
+
+  it("says how many items fit when a list is cut", () => {
+    const big = Array.from({ length: 1_000 }, (_, index) => ({ id: index, overview: "x".repeat(500) }));
+    const result = finish(big);
+    expect(result.notice).toMatch(/Only the first \d+ of 1000 items fit/);
+  });
+
+  it("measures UTF-8 bytes, not characters, against the cap", () => {
+    const wide = Array.from({ length: 1_000 }, (_, index) => ({ id: index, overview: "😀".repeat(150) }));
+    const result = finish(wide);
+    expect(result.truncated).toBe(true);
+    expect(bytes(result)).toBeLessThanOrEqual(MAX_RESULT_BYTES);
+  });
+
+  it("shrinks a single oversized object until the serialized result fits", () => {
+    const huge = { seasons: Array.from({ length: 240 }, (_, s) => ({ number: s, episodes: Array.from({ length: 240 }, (_, e) => ({ number: e, title: "t".repeat(40) })) })) };
+    const result = finish(huge);
+    expect(result.truncated).toBe(true);
+    expect(result.data).not.toBeNull();
+    expect(bytes(result)).toBeLessThanOrEqual(MAX_RESULT_BYTES);
+  });
+
+  it("keeps something of a list whose first item alone is too large", () => {
+    const result = finish([{ blob: Array.from({ length: 240 }, () => ({ text: "y".repeat(590) })) }]);
+    expect(Array.isArray(result.data) && result.data.length).toBe(1);
+    expect(bytes(result)).toBeLessThanOrEqual(MAX_RESULT_BYTES);
+  });
+
+  it("keeps untrusted delimiters intact when stricter passes shorten wrapped text", () => {
+    const comments = Array.from({ length: 400 }, (_, index) => ({ id: index, comment: wrapUntrusted("z".repeat(1_400)) }));
+    const result = finish(comments, { raw: true });
+    for (const item of result.data as Array<{ comment: string }>) {
+      expect(item.comment.startsWith(`${UNTRUSTED_OPEN}\n`)).toBe(true);
+      expect(item.comment.endsWith(`\n${UNTRUSTED_CLOSE}`)).toBe(true);
+    }
+    expect(bytes(result)).toBeLessThanOrEqual(MAX_RESULT_BYTES);
   });
 });

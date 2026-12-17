@@ -81,6 +81,8 @@ export const traktApiKey = defineProvider({
   health: async ({ account, fetch, signal }) => {
     const response = await fetch(`${TRAKT_API_ORIGIN}/movies/trending?page=1&limit=1`, {
       signal,
+      // Never follow a redirect: the client ID must not be replayed to any other URL.
+      redirect: "manual",
       headers: {
         ...account.headers(),
         accept: "application/json",
@@ -93,6 +95,9 @@ export const traktApiKey = defineProvider({
       await response.body?.cancel();
     } catch {
       // Only the status matters.
+    }
+    if (response.type === "opaqueredirect" || (response.status >= 300 && response.status < 400)) {
+      throw new Error(`Trakt answered with an unexpected redirect (HTTP ${response.status}) while checking the client ID; it was not followed.`);
     }
     if (response.status === 401 || response.status === 403) {
       throw new ProviderError({ reason: "unauthorized", status: response.status });

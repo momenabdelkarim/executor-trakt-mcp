@@ -4,7 +4,7 @@
  */
 import { describe, expect, it } from "vitest";
 import { TraktApiError } from "../src/errors.js";
-import { approvalOf, emptyResponse, jsonResponse, mockContext, rejectsInput, run, runError, runUndecoded } from "./helpers.js";
+import { approvalOf, emptyResponse, inputJsonSchema, jsonResponse, mockContext, rejectsInput, run, runError, runUndecoded } from "./helpers.js";
 
 const REMOVALS = ["watchlist.remove", "ratings.remove", "history.remove", "lists.removeItems"] as const;
 const withList = (path: string, input: Record<string, unknown>) => (path === "lists.removeItems" ? { list: "my-list", ...input } : input);
@@ -59,7 +59,13 @@ describe("sync removals", () => {
   it.each(REMOVALS)("%s refuses an empty removal", async (path) => {
     const mock = mockContext();
     expect((await runError(path, withList(path, {}), mock)).message).toMatch(/at least one item/);
-    expect((await runError(path, withList(path, { movies: [], shows: [] }), mock)).message).toMatch(/at least one item/);
+    if (path === "history.remove") {
+      // History removal schemas require non-empty arrays; the handler refuses them too.
+      expect(rejectsInput(path, { movies: [], shows: [] })).toBe(true);
+      expect((await runUndecoded(path, { movies: [], shows: [] }, mock)).message).toMatch(/at least one item/);
+    } else {
+      expect((await runError(path, withList(path, { movies: [], shows: [] }), mock)).message).toMatch(/at least one item/);
+    }
     expect(mock.requests).toHaveLength(0);
   });
 
@@ -87,6 +93,71 @@ describe("sync removals", () => {
   it("lists.removeItems refuses unsafe list IDs", () => {
     for (const list of ["../../sync/history", "0", "", "my list", "a/b"]) {
       expect(rejectsInput("lists.removeItems", { list, movies: [{ ids: { trakt: 1 } }] }), list).toBe(true);
+    }
+  });
+
+  it("history.remove refuses a bare show: one show ID must never delete every play of every episode", async () => {
+    const mock = mockContext();
+    expect(rejectsInput("history.remove", { shows: [{ ids: { trakt: 1388 } }] })).toBe(true);
+    expect((await runUndecoded("history.remove", { shows: [{ ids: { trakt: 1388 } }] }, mock)).message).toMatch(
+      /A whole show is not accepted/,
+    );
+    expect(mock.requests).toHaveLength(0);
+  });
+
+  it("history.remove refuses a bare season, by number or by season ID", async () => {
+    const mock = mockContext();
+    const bareSeason = { shows: [{ ids: { trakt: 1388 }, seasons: [{ number: 2 }] }] };
+    expect(rejectsInput("history.remove", bareSeason)).toBe(true);
+    expect((await runUndecoded("history.remove", bareSeason, mock)).message).toMatch(/A whole season is not accepted/);
+    // No seasons bucket is published; the decoder drops one, leaving nothing to remove.
+    expect(Object.keys((inputJsonSchema("history.remove") as { properties: object }).properties)).not.toContain("seasons");
+    expect((await runError("history.remove", { seasons: [{ ids: { trakt: 3950 } }] }, mock)).message).toMatch(/at least one item/);
+    expect((await runUndecoded("history.remove", { seasons: [{ ids: { trakt: 3950 } }] }, mock)).message).toMatch(
+      /seasons are not accepted/,
+    );
+    expect(mock.requests).toHaveLength(0);
+  });
+
+  it("history.remove refuses empty nested seasons and episodes arrays", async () => {
+    const mock = mockContext();
+    for (const show of [
+      { ids: { trakt: 1388 }, seasons: [] },
+      { ids: { trakt: 1388 }, seasons: [{ number: 1, episodes: [] }] },
+    ]) {
+      expect(rejectsInput("history.remove", { shows: [show] }), JSON.stringify(show)).toBe(true);
+      expect((await runUndecoded("history.remove", { shows: [show] }, mock)).message).toMatch(/empty list is not accepted/);
+    }
+    expect(rejectsInput("history.remove", { historyIds: [] })).toBe(true);
+    expect(mock.requests).toHaveLength(0);
+  });
+
+  it("history.remove caps one call at 25 plays across movies, episodes and history IDs", async () => {
+    const mock = mockContext();
+    const ids = Array.from({ length: 26 }, (_, index) => index + 1);
+    expect(rejectsInput("history.remove", { historyIds: ids })).toBe(true);
+    expect((await runUndecoded("history.remove", { historyIds: ids }, mock)).message).toMatch(/at most 25 plays/);
+    const episodes = Array.from({ length: 26 }, (_, index) => ({ number: index + 1 }));
+    const many = { shows: [{ ids: { trakt: 1388 }, seasons: [{ number: 1, episodes }] }] };
+    expect(rejectsInput("history.remove", many)).toBe(true);
+    expect((await runUndecoded("history.remove", many, mock)).message).toMatch(/at most 25 plays/);
+    const mixed = {
+      movies: Array.from({ length: 10 }, (_, index) => ({ ids: { trakt: index + 1 } })),
+      historyIds: ids.slice(0, 10),
+      shows: [{ ids: { trakt: 1388 }, seasons: [{ number: 1, episodes: episodes.slice(0, 6) }] }],
+    };
+    expect((await runError("history.remove", mixed, mock)).message).toMatch(/at most 25 plays/);
+    expect(mock.requests).toHaveLength(0);
+  });
+
+  it("history.remove still requires approval for every allowed shape", async () => {
+    for (const input of [
+      { historyIds: [1] },
+      { movies: [{ ids: { trakt: 481 } }] },
+      { episodes: [{ ids: { trakt: 73482 } }] },
+      { shows: [{ ids: { trakt: 1388 }, seasons: [{ number: 1, episodes: [{ number: 1 }] }] }] },
+    ]) {
+      expect(await approvalOf("history.remove", input), JSON.stringify(input)).toBe("user-approval");
     }
   });
 

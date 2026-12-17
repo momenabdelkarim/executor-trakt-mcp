@@ -20,6 +20,8 @@ export class TraktApiError extends Error {
     readonly method: string,
     /** Route template of the failed request, such as `/movies/{}/ratings`. */
     readonly route: string,
+    /** Trakt's `error` code, only when it is one of the allowlisted codes. */
+    readonly code?: string,
   ) {
     super(message);
   }

@@ -4,8 +4,11 @@
  * - `readTool`: a query. No approval rule.
  * - `writeTool`: a routine write (check-in, add to watchlist/history/ratings/list, create list,
  *   hide/unhide a recommendation). Explicit `never()`: runs without asking.
- * - `destructiveTool`: a removal. `always()`: every call returns `"user-approval"`, so Executor
- *   pauses for a person, given an approval mode that prompts (see the README).
+ * - `destructiveTool`: a removal. `always()`: every call returns `"user-approval"`. Executor only
+ *   pauses for a person when the MCP connection's OAuth grant was issued with a prompting
+ *   elicitation mode (`?elicitation_mode=browser` at initial consent). In Executor's default
+ *   `automatic` mode a `"user-approval"` result is accepted unattended. Editing the MCP URL later
+ *   does not change an existing grant: revoke the connection and reconnect. See the README.
  *
  * Annotations are advisory hints for MCP clients; the approval rule is what Executor enforces.
  */
@@ -69,7 +72,7 @@ export function destructiveTool<Input>(
   return mutation<Input, ToolResult, TraktMutationContext>(
     {
       title: spec.title,
-      description: `${spec.description} Requires your approval on every call.`,
+      description: `${spec.description} Declares user approval on every call; a person is asked only if the Executor connection was authorized with a prompting approval mode (otherwise Executor approves it automatically), so state exactly what will be removed and call it only when the user asked.`,
       input: spec.input,
       output: toolResultSchema,
       approval: always<Input>(),

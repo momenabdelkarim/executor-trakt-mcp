@@ -29,7 +29,11 @@ const LIST_SORT = [
 ] as const;
 const SORT_HOW = ["asc", "desc"] as const;
 const PRIVACY = ["private", "link", "friends", "public"] as const;
-const LIST_BUCKETS = ["movies", "shows", "seasons", "episodes", "people"] as const;
+/**
+ * Trakt's OpenAPI documents movies, shows, seasons and episodes for adding to and removing from
+ * personal lists; people are not offered for writes.
+ */
+const LIST_BUCKETS = ["movies", "shows", "seasons", "episodes"] as const;
 
 export const listsMine = readTool(
   {
@@ -132,14 +136,13 @@ export const listsAddItems = writeTool(
   {
     title: "Add items to a list",
     description:
-      "Add movies, shows, seasons, episodes or people to one of your lists by explicit IDs. Optional per-item notes need Trakt VIP.",
+      "Add movies, shows, seasons or episodes to one of your lists by explicit IDs. Optional per-item notes need Trakt VIP.",
     input: object({
       list: listIdSchema,
-      movies: array(notedItem).optional(),
-      shows: array(notedItem).optional(),
-      seasons: array(notedItem).optional(),
-      episodes: array(notedItem).optional(),
-      people: array(notedItem).optional(),
+      movies: array(notedItem("movie")).optional(),
+      shows: array(notedItem("show")).optional(),
+      seasons: array(notedItem("season")).optional(),
+      episodes: array(notedItem("episode")).optional(),
     }),
     idempotent: true,
   },
@@ -156,14 +159,13 @@ export const listsAddItems = writeTool(
 export const listsRemoveItems = destructiveTool(
   {
     title: "Remove items from a list",
-    description: "Remove movies, shows, seasons, episodes or people from one of your lists. Explicit IDs only.",
+    description: "Remove movies, shows, seasons or episodes from one of your lists. Explicit IDs only.",
     input: object({
       list: listIdSchema,
-      movies: array(idItem).optional(),
-      shows: array(idItem).optional(),
-      seasons: array(idItem).optional(),
-      episodes: array(idItem).optional(),
-      people: array(idItem).optional(),
+      movies: array(idItem("movie")).optional(),
+      shows: array(idItem("show")).optional(),
+      seasons: array(idItem("season")).optional(),
+      episodes: array(idItem("episode")).optional(),
     }),
   },
   async (context, input) => {

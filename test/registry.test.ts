@@ -169,7 +169,8 @@ describe("approval policy", () => {
     }
     for (const path of DESTRUCTIVE_TOOLS) {
       expect(tools.get(path)?.annotations, path).toMatchObject({ readOnlyHint: false, destructiveHint: true });
-      expect(tools.get(path)?.description, path).toContain("Requires your approval on every call.");
+      expect(tools.get(path)?.description, path).toContain("Declares user approval on every call");
+      expect(tools.get(path)?.description, path).toContain("prompting approval mode");
     }
   });
 });
@@ -208,13 +209,46 @@ describe("stripped features", () => {
       additionalProperties: false,
       minProperties: 1,
     });
-    expect(Object.keys(schema.properties.movies.items.properties.ids.properties as object).sort()).toEqual([
-      "imdb",
-      "slug",
-      "tmdb",
-      "trakt",
-      "tvdb",
-    ]);
+  });
+
+  it("publishes media-specific ID keys, matching Trakt's OpenAPI ids objects", () => {
+    type Bucketed = { properties: Record<string, { items: { properties: { ids: { properties: object } } } }> };
+    const schema = inputJsonSchema("watchlist.remove") as Bucketed;
+    const keys = (bucket: string) => Object.keys(schema.properties[bucket]!.items.properties.ids.properties).sort();
+    expect(keys("movies")).toEqual(["imdb", "slug", "tmdb", "trakt"]);
+    expect(keys("shows")).toEqual(["imdb", "slug", "tmdb", "trakt", "tvdb"]);
+    expect(keys("seasons")).toEqual(["tmdb", "trakt", "tvdb"]);
+    expect(keys("episodes")).toEqual(["imdb", "tmdb", "trakt", "tvdb"]);
+  });
+
+  it("offers no people buckets on list writes", () => {
+    for (const path of ["lists.addItems", "lists.removeItems"]) {
+      const properties = (inputJsonSchema(path) as { properties: Record<string, unknown> }).properties;
+      expect(Object.keys(properties).sort(), path).toEqual(["episodes", "list", "movies", "seasons", "shows"]);
+    }
+  });
+
+  it("offers no seasons bucket on history writes, and bounds every history array", () => {
+    for (const path of ["history.add", "history.remove"]) {
+      const properties = (inputJsonSchema(path) as { properties: Record<string, { minItems?: number; maxItems?: number }> }).properties;
+      expect(properties, path).not.toHaveProperty("seasons");
+      for (const [name, property] of Object.entries(properties)) {
+        expect(property.minItems, `${path}.${name}`).toBe(1);
+        expect(property.maxItems, `${path}.${name}`).toBe(25);
+      }
+    }
+  });
+});
+
+describe("social sharing wording", () => {
+  it("never promises that check-ins are not shared, and points at the account's sharing settings", () => {
+    const meta = rootRouter().meta as { instructions?: string };
+    const texts = [meta.instructions ?? "", tools.get("checkin.movie")?.description ?? "", tools.get("checkin.episode")?.description ?? ""];
+    for (const text of texts) {
+      expect(text).not.toMatch(/never (?:shares|posts? to social)/i);
+      expect(text).toMatch(/default sharing settings/);
+    }
+    expect(meta.instructions).toMatch(/turn off auto-sharing in Trakt's web settings/);
   });
 });
 
