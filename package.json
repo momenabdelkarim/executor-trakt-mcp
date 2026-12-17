@@ -1,0 +1,21 @@
+{
+  "name": "executor-trakt-mcp",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Curated Trakt tools for Executor.sh, built as a native TypeScript defineApp app with Executor-managed OAuth.",
+  "license": "MIT",
+  "type": "module",
+  "scripts": {
+    "typecheck": "tsc --noEmit -p tsconfig.json && tsc --noEmit -p tsconfig.test.json",
+    "test": "vitest run",
+    "check": "npm run typecheck && npm test"
+  },
+  "dependencies": {
+    "apps": "0.0.1-beta.155"
+  },
+  "devDependencies": {
+    "effect": "4.2.1",
+    "typescript": "7.0.2",
+    "vitest": "5.1.2"
+  }
+}

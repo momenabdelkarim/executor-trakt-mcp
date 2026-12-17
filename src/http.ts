@@ -1,0 +1,307 @@
+/**
+ * The one place that talks to api.trakt.tv. It sets Trakt's required headers on every request,
+ * renders credentials only through the accounts' declared placements, refuses any URL that is
+ * not exactly the expected api.trakt.tv path, maps error statuses to safe messages, and handles
+ * HTTP 429 without ever retrying a mutating request.
+ */
+import { ProviderError } from "apps";
+import {
+  MAX_GET_RETRY_WAIT_SECONDS,
+  MAX_RESPONSE_CHARS,
+  TRAKT_API_ORIGIN,
+  TRAKT_API_VERSION,
+  USER_AGENT,
+} from "./constants.js";
+import { TraktApiError, TraktRateLimitedError } from "./errors.js";
+import type { TraktPath } from "./validation.js";
+
+/** An account whose credential placements render as request headers. */
+export interface CredentialSource {
+  headers(): Record<string, string>;
+}
+
+/** The part of a tool context the HTTP client needs. Executor's query and mutation contexts fit it. */
+export interface TraktHttpContext {
+  readonly fetch: (input: string | URL | Request, init?: RequestInit) => Promise<Response>;
+  readonly signal: AbortSignal;
+  readonly user: {
+    readonly accounts: {
+      /** OAuth account: renders `authorization: Bearer <sealed handle>`. */
+      readonly trakt: CredentialSource;
+      /** Client ID account: renders `trakt-api-key: <sealed handle>`. */
+      readonly traktApiKey: CredentialSource;
+    };
+  };
+}
+
+export type QueryValue = string | number | boolean | undefined;
+
+export interface TraktRequest {
+  readonly method: "GET" | "POST" | "DELETE";
+  readonly target: TraktPath;
+  readonly query?: Readonly<Record<string, QueryValue>>;
+  readonly body?: unknown;
+  /**
+   * What HTTP 401 means for this request, when it is not an expired sign-in. Deleting another
+   * user's comment answers 401, which must not be reported as "reconnect your account".
+   */
+  readonly unauthorizedMeaning?: string;
+}
+
+/** Trakt's `X-Pagination-*` headers. */
+export interface Pagination {
+  readonly page: number;
+  readonly limit: number;
+  readonly pageCount?: number;
+  readonly itemCount?: number;
+}
+
+export interface TraktResponse {
+  readonly status: number;
+  readonly data: unknown;
+  readonly pagination?: Pagination;
+}
+
+/**
+ * Trakt's required headers plus the two credential placements. Only the `trakt-api-key` and
+ * `authorization` values the accounts render are used, so a handle can never land elsewhere.
+ */
+export function traktHeaders(context: TraktHttpContext): Record<string, string> {
+  const apiKey = context.user.accounts.traktApiKey.headers()["trakt-api-key"];
+  const authorization = context.user.accounts.trakt.headers()["authorization"];
+  if (apiKey === undefined || apiKey === "") {
+    throw new Error("The Trakt API key (client ID) account is not connected. Connect it on the app's Accounts tab.");
+  }
+  if (authorization === undefined || authorization === "") {
+    throw new Error("The Trakt OAuth account is not connected. Connect it on the app's Accounts tab.");
+  }
+  return {
+    accept: "application/json",
+    "content-type": "application/json",
+    "user-agent": USER_AGENT,
+    "trakt-api-version": TRAKT_API_VERSION,
+    "trakt-api-key": apiKey,
+    authorization,
+  };
+}
+
+/** Build the request URL and refuse anything that did not stay on api.trakt.tv at that exact path. */
+export function buildUrl(target: TraktPath, query: Readonly<Record<string, QueryValue>> = {}): string {
+  if (!target.path.startsWith("/")) throw new Error("Trakt paths must start with '/'.");
+  const url = new URL(target.path, TRAKT_API_ORIGIN);
+  if (url.origin !== TRAKT_API_ORIGIN || url.pathname !== target.path) {
+    throw new Error("Refusing a Trakt request whose path would be rewritten.");
+  }
+  for (const [key, value] of Object.entries(query)) {
+    if (value !== undefined) url.searchParams.set(key, String(value));
+  }
+  return url.toString();
+}
+
+const parseCount = (value: string | null): number | undefined => {
+  if (value === null || !/^[0-9]{1,15}$/.test(value)) return undefined;
+  return Number(value);
+};
+
+/** Read `X-Pagination-*`. Returns undefined when the endpoint did not paginate. */
+export function readPagination(headers: Headers): Pagination | undefined {
+  const page = parseCount(headers.get("x-pagination-page"));
+  const limit = parseCount(headers.get("x-pagination-limit"));
+  if (page === undefined || limit === undefined) return undefined;
+  const pageCount = parseCount(headers.get("x-pagination-page-count"));
+  const itemCount = parseCount(headers.get("x-pagination-item-count"));
+  return {
+    page,
+    limit,
+    ...(pageCount === undefined ? {} : { pageCount }),
+    ...(itemCount === undefined ? {} : { itemCount }),
+  };
+}
+
+/** `Retry-After` as seconds: a non-negative integer or an HTTP date. */
+export function parseRetryAfter(value: string | null, now: number = Date.now()): number | undefined {
+  if (value === null) return undefined;
+  const trimmed = value.trim();
+  if (/^[0-9]{1,6}$/.test(trimmed)) return Number(trimmed);
+  const when = Date.parse(trimmed);
+  if (!Number.isFinite(when)) return undefined;
+  return Math.max(0, Math.ceil((when - now) / 1000));
+}
+
+/** The bucket name from Trakt's `X-Ratelimit` JSON header, when well formed. */
+export function parseRateLimitBucket(value: string | null): string | undefined {
+  if (value === null) return undefined;
+  try {
+    const parsed: unknown = JSON.parse(value);
+    const name = typeof parsed === "object" && parsed !== null ? (parsed as { name?: unknown }).name : undefined;
+    return typeof name === "string" && /^[A-Z_]{1,64}$/.test(name) ? name : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+const sleep = (milliseconds: number, signal: AbortSignal): Promise<void> =>
+  new Promise((resolve, reject) => {
+    if (signal.aborted) {
+      reject(signal.reason);
+      return;
+    }
+    const onAbort = () => {
+      clearTimeout(timer);
+      reject(signal.reason);
+    };
+    const timer = setTimeout(() => {
+      signal.removeEventListener("abort", onAbort);
+      resolve();
+    }, milliseconds);
+    signal.addEventListener("abort", onAbort, { once: true });
+  });
+
+const discard = async (response: Response): Promise<void> => {
+  try {
+    await response.body?.cancel();
+  } catch {
+    // The body is not needed; a failure to cancel it changes nothing.
+  }
+};
+
+/** Short, cleaned text from a documented field of Trakt's error body, when there is one. */
+const upstreamDetail = (body: unknown): string | undefined => {
+  if (typeof body !== "object" || body === null) return undefined;
+  const record = body as Record<string, unknown>;
+  for (const key of ["error_description", "error", "message"]) {
+    const value = record[key];
+    if (typeof value === "string" && value.trim() !== "") {
+      const cleaned = value.replace(/[\u0000-\u001F\u007F-\u009F\u200B-\u200F\u202A-\u202E\u2066-\u2069]/g, " ").trim();
+      return cleaned.length > 200 ? `${cleaned.slice(0, 199)}…` : cleaned;
+    }
+  }
+  return undefined;
+};
+
+const readErrorBody = async (response: Response): Promise<unknown> => {
+  try {
+    const text = await response.text();
+    if (text === "" || text.length > 16_384) return undefined;
+    return JSON.parse(text) as unknown;
+  } catch {
+    return undefined;
+  }
+};
+
+const STATUS_MESSAGES: Readonly<Record<number, string>> = {
+  400: "Trakt rejected the request as malformed (HTTP 400). Check the input.",
+  403: "Trakt refused the API key (HTTP 403). The 'Trakt API key' account must hold the Client ID of the same Trakt app whose OAuth client signed in.",
+  404: "Trakt found nothing at that ID, slug or list (HTTP 404).",
+  405: "Trakt does not allow this method here (HTTP 405).",
+  409: "Trakt reported a conflict (HTTP 409).",
+  412: "Trakt rejected the request headers (HTTP 412).",
+  420: "The Trakt account limit for this action was exceeded (HTTP 420). Trakt VIP raises most limits.",
+  422: "Trakt could not process the request (HTTP 422). Check the IDs and values sent.",
+  423: "The Trakt account is locked (HTTP 423). Contact Trakt support.",
+  426: "This action requires Trakt VIP (HTTP 426).",
+};
+
+/** Map a failed response to a thrown error. */
+async function statusError(response: Response, request: TraktRequest): Promise<Error> {
+  const { status } = response;
+  if (status === 401) {
+    await discard(response);
+    if (request.unauthorizedMeaning !== undefined) {
+      return new TraktApiError(
+        `Trakt refused this (HTTP 401): ${request.unauthorizedMeaning} (${request.method} ${request.target.route})`,
+        status,
+        request.method,
+        request.target.route,
+      );
+    }
+    return new ProviderError({ reason: "unauthorized", status });
+  }
+  if (status >= 500) {
+    await discard(response);
+    return new ProviderError({ reason: "unavailable", status });
+  }
+  const body = await readErrorBody(response);
+  let message = STATUS_MESSAGES[status] ?? `Trakt answered HTTP ${status}.`;
+  if (status === 409 && typeof body === "object" && body !== null) {
+    const expiresAt = (body as { expires_at?: unknown }).expires_at;
+    if (typeof expiresAt === "string" && Number.isFinite(Date.parse(expiresAt))) {
+      message += ` A check-in is already in progress until ${new Date(expiresAt).toISOString()}.`;
+    }
+  }
+  const detail = upstreamDetail(body);
+  if (detail !== undefined) message += ` Trakt said: ${detail}`;
+  return new TraktApiError(`${message} (${request.method} ${request.target.route})`, status, request.method, request.target.route);
+}
+
+async function readJson(response: Response, request: TraktRequest): Promise<unknown> {
+  if (response.status === 204) return null;
+  const text = await response.text();
+  if (text.trim() === "") return null;
+  if (text.length > MAX_RESPONSE_CHARS) {
+    throw new TraktApiError(
+      `Trakt's response was too large to process (${request.method} ${request.target.route}). Ask for a smaller page.`,
+      response.status,
+      request.method,
+      request.target.route,
+    );
+  }
+  try {
+    return JSON.parse(text) as unknown;
+  } catch {
+    throw new TraktApiError(
+      `Trakt returned a response that is not JSON (${request.method} ${request.target.route}).`,
+      response.status,
+      request.method,
+      request.target.route,
+    );
+  }
+}
+
+/**
+ * Send one request to Trakt. A GET that gets HTTP 429 with a short Retry-After is retried once;
+ * every other 429, and every 429 on POST or DELETE, throws `TraktRateLimitedError`.
+ */
+export async function traktRequest(context: TraktHttpContext, request: TraktRequest): Promise<TraktResponse> {
+  const url = buildUrl(request.target, request.query);
+  const init: RequestInit = {
+    method: request.method,
+    headers: traktHeaders(context),
+    signal: context.signal,
+  };
+  if (request.body !== undefined) init.body = JSON.stringify(request.body);
+
+  for (let attempt = 0; ; attempt += 1) {
+    const response = await context.fetch(url, init);
+    if (response.status === 429) {
+      const retryAfter = parseRetryAfter(response.headers.get("retry-after"));
+      const bucket = parseRateLimitBucket(response.headers.get("x-ratelimit"));
+      await discard(response);
+      if (
+        request.method === "GET" &&
+        attempt === 0 &&
+        retryAfter !== undefined &&
+        retryAfter <= MAX_GET_RETRY_WAIT_SECONDS
+      ) {
+        await sleep(retryAfter * 1_000, context.signal);
+        continue;
+      }
+      const wait = retryAfter === undefined ? "Wait before trying again" : `Retry after ${retryAfter} s`;
+      const writeNote =
+        request.method === "GET"
+          ? ""
+          : " The request was not applied by Trakt and was not retried automatically; Trakt allows about one write per second.";
+      throw new TraktRateLimitedError(
+        `Trakt rate limit reached (HTTP 429${bucket === undefined ? "" : `, ${bucket}`}). ${wait}.${writeNote} (${request.method} ${request.target.route})`,
+        request.method,
+        request.target.route,
+        retryAfter,
+        bucket,
+      );
+    }
+    if (!response.ok) throw await statusError(response, request);
+    const data = await readJson(response, request);
+    const pagination = readPagination(response.headers);
+    return pagination === undefined ? { status: response.status, data } : { status: response.status, data, pagination };
+  }
+}

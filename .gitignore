@@ -1,0 +1,8 @@
+node_modules/
+.deploy/
+coverage/
+*.log
+.DS_Store
+.env
+.env.*
+.npmrc
